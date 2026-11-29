@@ -18,7 +18,8 @@ use crate::{
         dsprot::{DsProtDecryptOptions, DsProtDecryptResult, DsProtEncryptOptions, DsProtError, DsProtInfo, DsProtState},
     },
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
-    rom::{AutoloadError, LibraryEntry},
+    rom::{AutoloadError, DsProgram, DsiBuildInfoError, LibraryEntry, raw::DsiBuildInfo},
+    util::private::Sealed,
 };
 
 /// ARM9 program.
@@ -976,5 +977,17 @@ impl<'a> Arm9<'a> {
 impl AsRef<[u8]> for Arm9<'_> {
     fn as_ref(&self) -> &[u8] {
         &self.data
+    }
+}
+
+impl Sealed for Arm9<'_> {}
+
+impl DsProgram for Arm9<'_> {
+    fn dsi_build_info(&self, offset: u32) -> Result<&DsiBuildInfo, DsiBuildInfoError> {
+        Ok(DsiBuildInfo::borrow_from_slice(slice_data(&self.data, offset.., || "ARM9i build info")?)?)
+    }
+
+    fn dsi_build_info_mut(&mut self, offset: u32) -> Result<&mut DsiBuildInfo, DsiBuildInfoError> {
+        Ok(DsiBuildInfo::borrow_from_slice_mut(slice_data_mut(self.data.to_mut(), offset.., || "ARM9i build info")?)?)
     }
 }

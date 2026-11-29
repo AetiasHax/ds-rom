@@ -10,8 +10,9 @@ use crate::{
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
     io::{FileError, open_file, write_file},
     rom::{
-        Arm7, Arm7Offsets, Arm9, Arm9AutoloadError, Arm9Offsets, Arm9Options, DsiProgram, DsiProgramOffsets,
-        RomConfigAlignment, RomConfigDsiAlignment, RomConfigDsiPaddingValues, RomConfigPaddingValues,
+        Arm7, Arm7Offsets, Arm7i, Arm9, Arm9AutoloadError, Arm9Offsets, Arm9Options, Arm9i, DsProgram, DsiBuildInfoError,
+        DsiProgram, DsiProgramOffsets, RomConfigAlignment, RomConfigDsiAlignment, RomConfigDsiPaddingValues,
+        RomConfigPaddingValues,
         raw::{MultibootSignature, ProgramOffset, RawMultibootSignatureError, TableOffset},
     },
 };
@@ -111,6 +112,24 @@ pub enum RawDsiProgramError {
     DataOutOfBounds {
         /// Source error.
         source: DataOutOfBoundsError,
+    },
+    /// See [`DsiBuildInfoError`]
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// See [`RawArm9Error`]
+    #[snafu(transparent)]
+    RawArm9 {
+        /// Source error.
+        source: RawArm9Error,
+    },
+    /// See [`RawArm7Error`]
+    #[snafu(transparent)]
+    RawArm7 {
+        /// Source error.
+        source: RawArm7Error,
     },
 }
 
@@ -655,14 +674,15 @@ impl<'a> Rom<'a> {
         })
     }
 
-    fn dsi_program(
+    fn dsi_program<P: DsProgram>(
         &'a self,
+        ds_program: &P,
         header: &Header,
         program: &ProgramOffset,
         build_info_offset: u32,
         modcrypt_area: &TableOffset,
         name: &'static str,
-    ) -> Result<DsiProgram<'a>, RawDsiProgramError> {
+    ) -> Result<DsiProgram<'a, P>, RawDsiProgramError> {
         debug_assert!(header.has_dsi_area());
 
         let modcrypt_size = if modcrypt_area.size == 0 || !header.dsi_flags.modcrypted() {
@@ -681,12 +701,12 @@ impl<'a> Rom<'a> {
         let start = program.offset;
         let end = start.checked_add(program.size).ok_or_else(|| OverflowError::new(format!("{name} end offset")))?;
         let data = slice_data(&self.data, start..end, || name)?;
-        Ok(DsiProgram::new(data, DsiProgramOffsets {
+        Ok(DsiProgram::new(data, ds_program, DsiProgramOffsets {
             entry_function: program.entry,
             base_address: program.base_addr,
             build_info_offset,
             modcrypt_size,
-        }))
+        })?)
     }
 
     /// Returns the ARM9i program of this [`Rom`].
@@ -694,12 +714,13 @@ impl<'a> Rom<'a> {
     /// # Errors
     ///
     /// See [`Self::header`].
-    pub fn arm9i(&'a self) -> Result<DsiProgram<'a>, RawDsiProgramError> {
+    pub fn arm9i(&'a self) -> Result<Arm9i<'a>, RawDsiProgramError> {
         let header = self.header()?;
         if !header.has_dsi_area() {
             return NoDsiAreaSnafu.fail();
         }
-        self.dsi_program(header, &header.arm9i, header.arm9i_build_info_offset, &header.modcrypt_area_1, "ARM9i")
+        let arm9 = self.arm9()?;
+        self.dsi_program(&arm9, header, &header.arm9i, header.arm9i_build_info_offset, &header.modcrypt_area_1, "ARM9i")
     }
 
     /// Returns the ARM7i program of this [`Rom`].
@@ -707,12 +728,13 @@ impl<'a> Rom<'a> {
     /// # Errors
     ///
     /// See [`Self::header`].
-    pub fn arm7i(&'a self) -> Result<DsiProgram<'a>, RawDsiProgramError> {
+    pub fn arm7i(&'a self) -> Result<Arm7i<'a>, RawDsiProgramError> {
         let header = self.header()?;
         if !header.has_dsi_area() {
             return NoDsiAreaSnafu.fail();
         }
-        self.dsi_program(header, &header.arm7i, header.arm7i_build_info_offset, &header.modcrypt_area_2, "ARM7i")
+        let arm7 = self.arm7()?;
+        self.dsi_program(&arm7, header, &header.arm7i, header.arm7i_build_info_offset, &header.modcrypt_area_2, "ARM7i")
     }
 
     /// Returns the DSi region padding of this [`Rom`].

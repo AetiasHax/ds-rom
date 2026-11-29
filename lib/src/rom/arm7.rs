@@ -2,14 +2,21 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{
+    error::{slice_data, slice_data_mut},
+    rom::{DsProgram, DsiBuildInfoError, raw::DsiBuildInfo},
+    util::private::Sealed,
+};
+
 /// ARM7 program.
+#[derive(Clone)]
 pub struct Arm7<'a> {
     data: Cow<'a, [u8]>,
     offsets: Arm7Offsets,
 }
 
 /// Offsets in the ARM7 program.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Arm7Offsets {
     /// Base address.
     pub base_address: u32,
@@ -55,5 +62,17 @@ impl<'a> Arm7<'a> {
     /// Returns a reference to the ARM7 offsets.
     pub fn offsets(&self) -> &Arm7Offsets {
         &self.offsets
+    }
+}
+
+impl Sealed for Arm7<'_> {}
+
+impl DsProgram for Arm7<'_> {
+    fn dsi_build_info(&self, offset: u32) -> Result<&DsiBuildInfo, DsiBuildInfoError> {
+        Ok(DsiBuildInfo::borrow_from_slice(slice_data(&self.data, offset.., || "ARM7i build info")?)?)
+    }
+
+    fn dsi_build_info_mut(&mut self, offset: u32) -> Result<&mut DsiBuildInfo, DsiBuildInfoError> {
+        Ok(DsiBuildInfo::borrow_from_slice_mut(slice_data_mut(self.data.to_mut(), offset.., || "ARM7i build info")?)?)
     }
 }
