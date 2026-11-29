@@ -1165,10 +1165,8 @@ impl<'a> Rom<'a> {
     fn extract_dsi_area(rom: &'a raw::Rom, header: &raw::Header) -> Result<(DsiArea<'a>, RomConfigDsi), RomExtractError> {
         let mut arm9i = rom.arm9i()?;
         let mut arm7i = rom.arm7i()?;
-        if let Some(modcrypt) = header.modcrypt() {
-            arm9i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area));
-            arm7i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm7));
-        }
+        arm9i.apply_modcrypt(header);
+        arm7i.apply_modcrypt(header);
 
         // Everything between the end of the DS region and the ARM9i program is dummy data
         let region_padding = rom.region_padding()?.to_vec().into_boxed_slice();

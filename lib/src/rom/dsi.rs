@@ -5,11 +5,10 @@ use snafu::Snafu;
 
 use crate::{
     compress::lz77::{Lz77, Lz77CompressError, Lz77DecompressError},
-    crypto::modcrypt::Modcrypt,
     error::{DataOutOfBoundsError, OverflowError},
     rom::{
         Arm7, Arm9,
-        raw::{DsiBuildInfo, RawDsiBuildInfoError},
+        raw::{DsiBuildInfo, Header, RawDsiBuildInfoError},
     },
     util::private::Sealed,
 };
@@ -115,7 +114,11 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
 
     /// De/encrypts the Modcrypt area at the start of this program in place. AES-CTR is symmetric, so this both encrypts and
     /// decrypts. Does nothing if this program is not Modcrypted.
-    pub fn apply_modcrypt(&mut self, modcrypt: &Modcrypt, counter: [u8; 16]) {
+    pub fn apply_modcrypt(&mut self, header: &Header) {
+        let Some(modcrypt) = header.modcrypt() else {
+            return;
+        };
+        let counter = P::modcrypt_counter(header);
         let size = (self.offsets.modcrypt_size as usize).min(self.data.len());
         if size == 0 {
             return;
@@ -242,8 +245,10 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
     }
 }
 
-/// Trait for extracting a [`DsiBuildInfo`] for a [`DsiProgram`]. Implemented by [`Arm9`] and [`Arm7`].
+/// Utility trait for [`DsiProgram`], implemented by [`Arm9`] and [`Arm7`].
 pub trait DsProgram: Sealed {
+    /// Creates a [`Modcrypt`] counter.
+    fn modcrypt_counter(header: &Header) -> [u8; 16];
     /// Returns a reference to the build info.
     fn dsi_build_info(&self, offset: u32) -> Result<&DsiBuildInfo, DsiBuildInfoError>;
     /// Returns a mutable reference to the build info.

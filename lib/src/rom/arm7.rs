@@ -3,8 +3,12 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    crypto::modcrypt::Modcrypt,
     error::{slice_data, slice_data_mut},
-    rom::{DsProgram, DsiBuildInfoError, raw::DsiBuildInfo},
+    rom::{
+        DsProgram, DsiBuildInfoError,
+        raw::{DsiBuildInfo, Header},
+    },
     util::private::Sealed,
 };
 
@@ -68,6 +72,10 @@ impl<'a> Arm7<'a> {
 impl Sealed for Arm7<'_> {}
 
 impl DsProgram for Arm7<'_> {
+    fn modcrypt_counter(header: &Header) -> [u8; 16] {
+        Modcrypt::counter(&header.sha1_hmac_arm7)
+    }
+
     fn dsi_build_info(&self, offset: u32) -> Result<&DsiBuildInfo, DsiBuildInfoError> {
         Ok(DsiBuildInfo::borrow_from_slice(slice_data(&self.data, offset.., || "ARM7i build info")?)?)
     }

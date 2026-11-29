@@ -16,9 +16,13 @@ use crate::{
     crypto::{
         blowfish::{Blowfish, BlowfishError, BlowfishKey, BlowfishLevel},
         dsprot::{DsProtDecryptOptions, DsProtDecryptResult, DsProtEncryptOptions, DsProtError, DsProtInfo, DsProtState},
+        modcrypt::Modcrypt,
     },
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
-    rom::{AutoloadError, DsProgram, DsiBuildInfoError, LibraryEntry, raw::DsiBuildInfo},
+    rom::{
+        AutoloadError, DsProgram, DsiBuildInfoError, LibraryEntry,
+        raw::{DsiBuildInfo, Header},
+    },
     util::private::Sealed,
 };
 
@@ -983,6 +987,10 @@ impl AsRef<[u8]> for Arm9<'_> {
 impl Sealed for Arm9<'_> {}
 
 impl DsProgram for Arm9<'_> {
+    fn modcrypt_counter(header: &Header) -> [u8; 16] {
+        Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area)
+    }
+
     fn dsi_build_info(&self, offset: u32) -> Result<&DsiBuildInfo, DsiBuildInfoError> {
         Ok(DsiBuildInfo::borrow_from_slice(slice_data(&self.data, offset.., || "ARM9i build info")?)?)
     }
