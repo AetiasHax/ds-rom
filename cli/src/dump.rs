@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use ds_rom::{
     compress::lz77::Lz77,
-    crypto::{blowfish::BlowfishKey, dsprot::DsProtDecryptOptions, hmac_sha1::HmacSha1, modcrypt::Modcrypt},
-    rom::{self, Arm9, Logo, Overlay, Rom, raw},
+    crypto::{blowfish::BlowfishKey, dsprot::DsProtDecryptOptions, hmac_sha1::HmacSha1},
+    rom::{self, Arm7i, Arm9, Arm9i, Logo, Overlay, Rom, raw},
 };
 
 use crate::print_hex;
@@ -48,6 +48,7 @@ impl Dump {
         let rom = raw::Rom::from_file(self.rom.clone())?;
         let header = rom.header()?;
         let mut arm9 = rom.arm9()?;
+        let mut arm7 = rom.arm7()?;
         if arm9.is_encrypted()
             && let Some(key) = &key
         {
@@ -65,6 +66,31 @@ impl Dump {
         if self.compress && !arm9.build_info()?.is_compressed() {
             arm9.compress()?;
         }
+        let (arm9i, arm7i) = if rom.header()?.has_dsi_area() {
+            let mut arm9i = rom.arm9i()?;
+            if arm9i.is_modcrypted() {
+                arm9i.apply_modcrypt(header);
+            }
+            if self.decompress && arm9i.is_compressed(&arm9)? {
+                arm9i.decompress(&mut arm9)?;
+            }
+            if self.compress && !arm9i.is_compressed(&arm9)? {
+                arm9i.compress(&mut arm9)?;
+            }
+            let mut arm7i = rom.arm7i()?;
+            if arm7i.is_modcrypted() {
+                arm7i.apply_modcrypt(header);
+            }
+            if self.decompress && arm7i.is_compressed(&arm7)? {
+                arm7i.decompress(&mut arm7)?;
+            }
+            if self.compress && !arm7i.is_compressed(&arm7)? {
+                arm7i.compress(&mut arm7)?;
+            }
+            (Some(arm9i), Some(arm7i))
+        } else {
+            (None, None)
+        };
 
         match &self.command {
             DumpCommand::Header(dump_header) => dump_header.run(&rom),
@@ -84,8 +110,8 @@ impl Dump {
             DumpCommand::MultibootSignature(dump_multiboot_signature) => dump_multiboot_signature.run(&rom),
             DumpCommand::Libraries(dump_libraries) => dump_libraries.run(&rom),
             DumpCommand::DsProt(dump_dsprot) => dump_dsprot.run(&rom),
-            DumpCommand::Arm9i(dump_arm9i) => dump_arm9i.run(&rom),
-            DumpCommand::Arm7i(dump_arm7i) => dump_arm7i.run(&rom),
+            DumpCommand::Arm9i(dump_arm9i) => dump_arm9i.run(arm9i.as_ref()),
+            DumpCommand::Arm7i(dump_arm7i) => dump_arm7i.run(arm7i.as_ref()),
         }
     }
 }
@@ -634,24 +660,16 @@ impl DumpDsProt {
 /// Prints the contents of the ARM9i program.
 #[derive(Args)]
 struct DumpArm9i {
-    /// Do not decrypt before printing.
-    #[arg(long)]
-    no_decrypt: bool,
-
     /// Prints contents as raw bytes.
     #[arg(long, short = 'R')]
     raw: bool,
 }
 
 impl DumpArm9i {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let mut arm9i = rom.arm9i()?;
-        let header = rom.header()?;
-        if !self.no_decrypt
-            && let Some(modcrypt) = header.modcrypt()
-        {
-            arm9i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area));
-        }
+    pub fn run(&self, arm9i: Option<&Arm9i>) -> Result<()> {
+        let Some(arm9i) = arm9i else {
+            bail!("This title has no ARM9i program");
+        };
         print_hex(arm9i.full_data(), self.raw, arm9i.offsets().base_address)?;
 
         Ok(())
@@ -661,24 +679,16 @@ impl DumpArm9i {
 /// Prints the contents of the ARM7i program.
 #[derive(Args)]
 struct DumpArm7i {
-    /// Do not decrypt before printing.
-    #[arg(long)]
-    no_decrypt: bool,
-
     /// Prints contents as raw bytes.
     #[arg(long, short = 'R')]
     raw: bool,
 }
 
 impl DumpArm7i {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let mut arm7i = rom.arm7i()?;
-        let header = rom.header()?;
-        if !self.no_decrypt
-            && let Some(modcrypt) = header.modcrypt()
-        {
-            arm7i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm7));
-        }
+    pub fn run(&self, arm7i: Option<&Arm7i>) -> Result<()> {
+        let Some(arm7i) = arm7i else {
+            bail!("This title has no ARM7i program");
+        };
         print_hex(arm7i.full_data(), self.raw, arm7i.offsets().base_address)?;
 
         Ok(())

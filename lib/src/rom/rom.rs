@@ -30,7 +30,8 @@ use crate::{
     error::OverflowError,
     io::{FileError, create_dir_all, create_file, create_file_and_dirs, open_file, read_file, read_to_string},
     rom::{
-        Arm9DsProtInfoError, Arm9WithTcmsOptions, AutoloadError, FileSystemLoadError, FileSystemPathOrderError,
+        Arm7i, Arm9DsProtInfoError, Arm9WithTcmsOptions, Arm9i, AutoloadError, DsProgram, DsiBuildInfo, DsiBuildInfoError,
+        DsiProgramCompressError, DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError,
         FileSystemTraverseError, HeaderPadding, OverlayDsProtError, RomConfig,
         raw::{
             DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError, RawMultibootSignatureError,
@@ -63,9 +64,9 @@ pub struct Rom<'a> {
 /// The area which holds the DSi-exclusive programs.
 pub struct DsiArea<'a> {
     /// ARM9i program, stored decrypted.
-    pub arm9i: DsiProgram<'a>,
+    pub arm9i: Arm9i<'a>,
     /// ARM7i program, stored decrypted.
-    pub arm7i: DsiProgram<'a>,
+    pub arm7i: Arm7i<'a>,
     /// Filler between the DS and DSi areas, see [`RomConfigDsi::region_padding`].
     pub region_padding: Box<[u8]>,
 }
@@ -472,6 +473,18 @@ pub enum RomSaveError {
         /// Source error.
         source: AutoloadError,
     },
+    /// See [`DsiProgramCompressError`].
+    #[snafu(transparent)]
+    DsiProgramCompress {
+        /// Source error.
+        source: DsiProgramCompressError,
+    },
+    /// See [`DsiBuildInfoError`].
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
 }
 
 /// Config file for the ARM9 main module.
@@ -521,6 +534,19 @@ pub struct OverlayTableConfig {
     pub table_signature: Option<HmacSha1Signature>,
     /// List of overlays.
     pub overlays: Vec<OverlayConfig>,
+}
+
+/// Config file for the ARM9i and ARM7i programs.
+#[derive(Serialize, Deserialize)]
+pub struct DsiProgramBuildConfig {
+    /// Various offsets within the module.
+    #[serde(flatten)]
+    pub offsets: DsiProgramOffsets,
+    /// Whether this module is compressed in the ROM.
+    pub compressed: bool,
+    /// Build info for this module.
+    #[serde(flatten)]
+    pub build_info: DsiBuildInfo,
 }
 
 impl<'a> Rom<'a> {
@@ -628,7 +654,7 @@ impl<'a> Rom<'a> {
         // --------------------- Load ARM7 program ---------------------
         let arm7 = read_file(path.join(&config.arm7_bin))?;
         let arm7_config = serde_saphyr::from_reader(open_file(path.join(&config.arm7_config))?)?;
-        let arm7 = Arm7::new(arm7, arm7_config);
+        let mut arm7 = Arm7::new(arm7, arm7_config);
 
         // --------------------- Load banner ---------------------
         let banner = if options.load_banner {
@@ -656,18 +682,36 @@ impl<'a> Rom<'a> {
             (FileSystem::new(num_overlays), vec![])
         };
 
-        // --------------------- Load DSi area ---------------------
         let dsi = if let Some(dsi_config) = &config.dsi {
+            // --------------------- Load ARM9i program ---------------------
             let arm9i = read_file(path.join(&dsi_config.arm9i_bin))?;
-            let arm9i_offsets = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_config))?)?;
+            let arm9i_build_config: DsiProgramBuildConfig =
+                serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_config))?)?;
+            let mut arm9i = DsiProgram::with_options(arm9i, arm9i_build_config.offsets, DsiProgramOptions {
+                originally_compressed: arm9i_build_config.compressed,
+            });
+            arm9i_build_config.build_info.assign_to_raw(arm9i.build_info_mut(&mut arm9)?);
+            if arm9i_build_config.compressed && options.compress {
+                log::info!("Compressing ARM9i program");
+                arm9i.compress(&mut arm9)?;
+            }
+
+            // --------------------- Load ARM7i program ---------------------
             let arm7i = read_file(path.join(&dsi_config.arm7i_bin))?;
-            let arm7i_offsets = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_config))?)?;
+            let arm7i_build_config: DsiProgramBuildConfig =
+                serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_config))?)?;
+            let mut arm7i = DsiProgram::with_options(arm7i, arm7i_build_config.offsets, DsiProgramOptions {
+                originally_compressed: arm7i_build_config.compressed,
+            });
+            if arm7i_build_config.compressed && options.compress {
+                log::info!("Compressing ARM7i program");
+                arm7i.compress(&mut arm7)?;
+            }
+
+            // --------------------- Load DSi region padding ---------------------
             let region_padding = read_file(path.join(&dsi_config.region_padding))?;
-            Some(DsiArea {
-                arm9i: DsiProgram::new(arm9i, arm9i_offsets),
-                arm7i: DsiProgram::new(arm7i, arm7i_offsets),
-                region_padding: region_padding.into_boxed_slice(),
-            })
+
+            Some(DsiArea { arm9i, arm7i, region_padding: region_padding.into_boxed_slice() })
         } else {
             None
         };
@@ -783,8 +827,37 @@ impl<'a> Rom<'a> {
             (None, None) => {}
         }
 
-        // --------------------- Save ARM9 program ---------------------
+        // --------------------- Save ARM9i program ---------------------
+        let dsi = match (&self.dsi, &self.config.dsi) {
+            (Some(dsi), Some(config)) => Some((dsi, config)),
+            (None, Some(_)) => {
+                log::warn!("DSi area not found, but config requested it to be saved");
+                None
+            }
+            (Some(_), None) => {
+                log::warn!("DSi area found, but config has no place to save it");
+                None
+            }
+            (None, None) => None,
+        };
+
         let mut plain_arm9 = self.arm9.clone();
+        if let Some((dsi, config)) = dsi {
+            let mut plain_arm9i = dsi.arm9i.clone();
+            if plain_arm9i.is_compressed(&plain_arm9)? {
+                log::info!("Decompressing ARM9i program");
+                plain_arm9i.decompress(&mut plain_arm9)?;
+            }
+            create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(plain_arm9i.full_data())?;
+            let arm9i_build_config = DsiProgramBuildConfig {
+                offsets: *plain_arm9i.offsets(),
+                compressed: dsi.arm9i.is_compressed(&self.arm9)?,
+                build_info: (*dsi.arm9i.build_info(&self.arm9)?).into(),
+            };
+            serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm9i_config))?, &arm9i_build_config)?;
+        }
+
+        // --------------------- Save ARM9 program ---------------------
         if plain_arm9.is_encrypted() {
             let Some(key) = key else {
                 return BlowfishKeyNeededSnafu {}.fail();
@@ -844,9 +917,26 @@ impl<'a> Rom<'a> {
             Self::save_overlays(&path.join(arm9_overlays_config), &self.arm9_overlay_table, "arm9")?;
         }
 
+        // --------------------- Save ARM7i program ---------------------
+        let mut plain_arm7 = self.arm7.clone();
+        if let Some((dsi, config)) = dsi {
+            let mut plain_arm7i = dsi.arm7i.clone();
+            if plain_arm7i.is_compressed(&plain_arm7)? {
+                log::info!("Decompressing ARM7i program");
+                plain_arm7i.decompress(&mut plain_arm7)?;
+            }
+            create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(plain_arm7i.full_data())?;
+            let arm7i_build_config = DsiProgramBuildConfig {
+                offsets: *plain_arm7i.offsets(),
+                compressed: dsi.arm7i.is_compressed(&self.arm7)?,
+                build_info: (*dsi.arm7i.build_info(&self.arm7)?).into(),
+            };
+            serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm7i_config))?, &arm7i_build_config)?;
+        }
+
         // --------------------- Save ARM7 program ---------------------
-        create_file_and_dirs(path.join(&self.config.arm7_bin))?.write_all(self.arm7.full_data())?;
-        serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&self.config.arm7_config))?, self.arm7.offsets())?;
+        create_file_and_dirs(path.join(&self.config.arm7_bin))?.write_all(plain_arm7.full_data())?;
+        serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&self.config.arm7_config))?, plain_arm7.offsets())?;
 
         // --------------------- Save ARM7 overlays ---------------------
         if let Some(arm7_overlays_config) = &self.config.arm7_overlays {
@@ -880,18 +970,9 @@ impl<'a> Rom<'a> {
             path_order_file.write_all("\n".as_bytes())?;
         }
 
-        // --------------------- Save DSi area ---------------------
-        match (&self.dsi, &self.config.dsi) {
-            (Some(dsi), Some(config)) => {
-                create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(dsi.arm9i.full_data())?;
-                serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm9i_config))?, dsi.arm9i.offsets())?;
-                create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(dsi.arm7i.full_data())?;
-                serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm7i_config))?, dsi.arm7i.offsets())?;
-                create_file_and_dirs(path.join(&config.region_padding))?.write_all(&dsi.region_padding)?;
-            }
-            (None, Some(_)) => log::warn!("DSi area not found, but config requested it to be saved"),
-            (Some(_), None) => log::warn!("DSi area found, but config has no place to save it"),
-            (None, None) => {}
+        // --------------------- Save DSi region padding ---------------------
+        if let Some((dsi, config)) = dsi {
+            create_file_and_dirs(path.join(&config.region_padding))?.write_all(&dsi.region_padding)?;
         }
 
         // --------------------- Save multiboot signature ---------------------
@@ -1084,10 +1165,8 @@ impl<'a> Rom<'a> {
     fn extract_dsi_area(rom: &'a raw::Rom, header: &raw::Header) -> Result<(DsiArea<'a>, RomConfigDsi), RomExtractError> {
         let mut arm9i = rom.arm9i()?;
         let mut arm7i = rom.arm7i()?;
-        if let Some(modcrypt) = header.modcrypt() {
-            arm9i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area));
-            arm7i.apply_modcrypt(&modcrypt, Modcrypt::counter(&header.sha1_hmac_arm7));
-        }
+        arm9i.apply_modcrypt(header);
+        arm7i.apply_modcrypt(header);
 
         // Everything between the end of the DS region and the ARM9i program is dummy data
         let region_padding = rom.region_padding()?.to_vec().into_boxed_slice();
@@ -1582,14 +1661,26 @@ impl<'a> Rom<'a> {
         self.multiboot_signature.as_ref()
     }
 
-    /// Returns the ARM9i program of this [`Rom`].
-    pub fn arm9i(&'a self) -> Option<&'a DsiProgram<'a>> {
+    /// Returns a reference to the ARM9i program of this [`Rom`].
+    pub fn arm9i(&self) -> Option<&Arm9i<'a>> {
         self.dsi.as_ref().map(|dsi| &dsi.arm9i)
     }
 
-    /// Returns the ARM9i program of this [`Rom`].
-    pub fn arm7i(&'a self) -> Option<&'a DsiProgram<'a>> {
+    /// Returns a mutable reference to the ARM9 and ARM9i programs of this [`Rom`].
+    pub fn arm9_and_arm9i_mut(&mut self) -> (&mut Arm9<'a>, Option<&mut Arm9i<'a>>) {
+        let arm9i = self.dsi.as_mut().map(|dsi| &mut dsi.arm9i);
+        (&mut self.arm9, arm9i)
+    }
+
+    /// Returns a reference to the ARM7i program of this [`Rom`].
+    pub fn arm7i(&self) -> Option<&Arm7i<'a>> {
         self.dsi.as_ref().map(|dsi| &dsi.arm7i)
+    }
+
+    /// Returns a mutable reference to the ARM7 and ARM7i programs of this [`Rom`].
+    pub fn arm7_and_arm7i_mut(&mut self) -> (&mut Arm7<'a>, Option<&mut Arm7i<'a>>) {
+        let arm7i = self.dsi.as_mut().map(|dsi| &mut dsi.arm7i);
+        (&mut self.arm7, arm7i)
     }
 
     /// Returns the [`HeaderPadding`] of this [`Rom`].
@@ -1725,10 +1816,10 @@ struct DsiLayout {
     block_hashtable_size: u32,
 }
 
-fn encrypt_dsi_program(
+fn encrypt_dsi_program<P: DsProgram>(
     writer: &mut ByteWriter,
     modcrypt: &Modcrypt,
-    program: &DsiProgram,
+    program: &DsiProgram<P>,
     offset: u32,
     counter: &[u8; 0x14],
     name: &str,
