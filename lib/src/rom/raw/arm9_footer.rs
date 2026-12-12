@@ -1,6 +1,7 @@
 use std::{fmt::Display, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
+use serde::Serialize;
 use snafu::{Backtrace, Snafu};
 
 use super::{NITROCODE, RawHeaderError};
@@ -8,7 +9,7 @@ use crate::error::{DataOutOfBoundsError, OverflowError, SliceCastError, handle_p
 
 /// Footer of the ARM9 program.
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
+#[derive(Clone, Copy, Zeroable, Pod, Serialize)]
 pub struct Arm9Footer {
     nitrocode: u32,
     /// Offset to [super::BuildInfo].

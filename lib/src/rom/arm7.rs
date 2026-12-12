@@ -7,7 +7,7 @@ use crate::{
     error::{slice_data, slice_data_mut},
     rom::{
         DsProgram, DsiBuildInfoError,
-        raw::{DsiBuildInfo, Header},
+        raw::{Arm7iAutoloadKind, DsiBuildInfo, Header},
     },
     util::private::Sealed,
 };
@@ -72,6 +72,8 @@ impl<'a> Arm7<'a> {
 impl Sealed for Arm7<'_> {}
 
 impl DsProgram for Arm7<'_> {
+    type DsiAutoloadKind = Arm7iAutoloadKind;
+
     fn modcrypt_counter(header: &Header) -> [u8; 16] {
         Modcrypt::counter(&header.sha1_hmac_arm7)
     }

@@ -1,6 +1,7 @@
 use std::{fmt::Display, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
+use serde::Serialize;
 use snafu::{Backtrace, Snafu};
 
 use super::{NITROCODE, RawHeaderError};
@@ -8,7 +9,7 @@ use crate::error::{SliceCastError, handle_pod_cast};
 
 /// Build info for the ARM9 module. This is the raw version, see the plain one [here](super::super::BuildInfo).
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
+#[derive(Clone, Copy, Zeroable, Pod, Serialize)]
 pub struct BuildInfo {
     /// Offset to the start of [`super::AutoloadInfo`]s.
     pub autoload_infos_start: u32,

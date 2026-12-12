@@ -30,9 +30,10 @@ use crate::{
     error::OverflowError,
     io::{FileError, create_dir_all, create_file, create_file_and_dirs, open_file, read_file, read_to_string},
     rom::{
-        Arm7i, Arm9DsProtInfoError, Arm9WithTcmsOptions, Arm9i, AutoloadError, DsProgram, DsiBuildInfo, DsiBuildInfoError,
-        DsiProgramCompressError, DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError,
-        FileSystemTraverseError, HeaderPadding, OverlayDsProtError, RomConfig,
+        Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DsProgram, DsiAutoload, DsiAutoloadError,
+        DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError, DsiProgramError,
+        DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
+        HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
         raw::{
             DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError, RawMultibootSignatureError,
             RawOverlayError,
@@ -485,6 +486,30 @@ pub enum RomSaveError {
         /// Source error.
         source: DsiBuildInfoError,
     },
+    /// See [`DsiProgramCodeError`].
+    #[snafu(transparent)]
+    DsiProgramCode {
+        /// Source error.
+        source: DsiProgramCodeError,
+    },
+    /// See [`DsiProgramAutoloadError`].
+    #[snafu(transparent)]
+    DsiProgramAutoload {
+        /// Source error.
+        source: DsiProgramAutoloadError,
+    },
+    /// See [`DsiAutoloadError`].
+    #[snafu(transparent)]
+    DsiAutoload {
+        /// Source error.
+        source: DsiAutoloadError,
+    },
+    /// See [`DsiProgramError`].
+    #[snafu(transparent)]
+    DsiProgram {
+        /// Source error.
+        source: DsiProgramError,
+    },
 }
 
 /// Config file for the ARM9 main module.
@@ -544,9 +569,6 @@ pub struct DsiProgramBuildConfig {
     pub offsets: DsiProgramOffsets,
     /// Whether this module is compressed in the ROM.
     pub compressed: bool,
-    /// Build info for this module.
-    #[serde(flatten)]
-    pub build_info: DsiBuildInfo,
 }
 
 impl<'a> Rom<'a> {
@@ -620,7 +642,7 @@ impl<'a> Rom<'a> {
         };
 
         // --------------------- Build ARM9 program ---------------------
-        let mut arm9 = Arm9::with_autoloads(arm9, &autoloads, arm9_build_config.offsets, Arm9WithTcmsOptions {
+        let mut arm9 = Arm9::with_autoloads(arm9, &autoloads, arm9_build_config.offsets, Arm9WithAutoloadsOptions {
             originally_compressed: arm9_build_config.compressed,
             originally_encrypted: arm9_build_config.encrypted,
             dsprot_state: arm9_build_config.dsprot_state,
@@ -683,26 +705,55 @@ impl<'a> Rom<'a> {
         };
 
         let dsi = if let Some(dsi_config) = &config.dsi {
+            // --------------------- Load ARM9i autoloads ---------------------
+            let mut arm9i_autoloads = vec![];
+
+            let arm9i_main = read_file(path.join(&dsi_config.arm9i_main.bin))?;
+            let arm9i_main_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_main.config))?)?;
+            arm9i_autoloads.push(DsiAutoload::new(arm9i_main, arm9i_main_info)?);
+
+            arm9i_autoloads.sort_by_key(|autoload| autoload.kind());
+
             // --------------------- Load ARM9i program ---------------------
             let arm9i = read_file(path.join(&dsi_config.arm9i_bin))?;
             let arm9i_build_config: DsiProgramBuildConfig =
                 serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_config))?)?;
-            let mut arm9i = DsiProgram::with_options(arm9i, arm9i_build_config.offsets, DsiProgramOptions {
-                originally_compressed: arm9i_build_config.compressed,
-            });
-            arm9i_build_config.build_info.assign_to_raw(arm9i.build_info_mut(&mut arm9)?);
+            let mut arm9i = DsiProgram::with_autoloads(
+                arm9i,
+                &mut arm9,
+                &arm9i_autoloads,
+                arm9i_build_config.offsets,
+                DsiProgramOptions { originally_compressed: arm9i_build_config.compressed },
+            )?;
             if arm9i_build_config.compressed && options.compress {
                 log::info!("Compressing ARM9i program");
                 arm9i.compress(&mut arm9)?;
             }
 
+            // --------------------- Load ARM7i autoloads ---------------------
+            let mut arm7i_autoloads = vec![];
+
+            let arm7i_main = read_file(path.join(&dsi_config.arm7i_main.bin))?;
+            let arm7i_main_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_main.config))?)?;
+            arm7i_autoloads.push(DsiAutoload::new(arm7i_main, arm7i_main_info)?);
+
+            let arm7i_swram = read_file(path.join(&dsi_config.arm7i_swram.bin))?;
+            let arm7i_swram_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_swram.config))?)?;
+            arm7i_autoloads.push(DsiAutoload::new(arm7i_swram, arm7i_swram_info)?);
+
+            arm7i_autoloads.sort_by_key(|autoload| autoload.kind());
+
             // --------------------- Load ARM7i program ---------------------
             let arm7i = read_file(path.join(&dsi_config.arm7i_bin))?;
             let arm7i_build_config: DsiProgramBuildConfig =
                 serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_config))?)?;
-            let mut arm7i = DsiProgram::with_options(arm7i, arm7i_build_config.offsets, DsiProgramOptions {
-                originally_compressed: arm7i_build_config.compressed,
-            });
+            let mut arm7i = DsiProgram::with_autoloads(
+                arm7i,
+                &mut arm7,
+                &arm7i_autoloads,
+                arm7i_build_config.offsets,
+                DsiProgramOptions { originally_compressed: arm7i_build_config.compressed },
+            )?;
             if arm7i_build_config.compressed && options.compress {
                 log::info!("Compressing ARM7i program");
                 arm7i.compress(&mut arm7)?;
@@ -848,13 +899,19 @@ impl<'a> Rom<'a> {
                 log::info!("Decompressing ARM9i program");
                 plain_arm9i.decompress(&mut plain_arm9)?;
             }
-            create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(plain_arm9i.full_data())?;
-            let arm9i_build_config = DsiProgramBuildConfig {
-                offsets: *plain_arm9i.offsets(),
-                compressed: dsi.arm9i.is_compressed(&self.arm9)?,
-                build_info: (*dsi.arm9i.build_info(&self.arm9)?).into(),
-            };
+            create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(plain_arm9i.code(&plain_arm9)?)?;
+            let arm9i_build_config =
+                DsiProgramBuildConfig { offsets: *plain_arm9i.offsets(), compressed: dsi.arm9i.is_compressed(&self.arm9)? };
             serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm9i_config))?, &arm9i_build_config)?;
+
+            // --------------------- Save ARM9i autoloads ---------------------
+            for autoload in plain_arm9i.autoloads(&plain_arm9)? {
+                let (bin_path, config_path) = match autoload.kind() {
+                    raw::Arm9iAutoloadKind::Main => (path.join(&config.arm9i_main.bin), path.join(&config.arm9i_main.config)),
+                };
+                create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
+                serde_saphyr::to_io_writer(&mut create_file_and_dirs(config_path)?, autoload.info())?;
+            }
         }
 
         // --------------------- Save ARM9 program ---------------------
@@ -925,13 +982,22 @@ impl<'a> Rom<'a> {
                 log::info!("Decompressing ARM7i program");
                 plain_arm7i.decompress(&mut plain_arm7)?;
             }
-            create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(plain_arm7i.full_data())?;
-            let arm7i_build_config = DsiProgramBuildConfig {
-                offsets: *plain_arm7i.offsets(),
-                compressed: dsi.arm7i.is_compressed(&self.arm7)?,
-                build_info: (*dsi.arm7i.build_info(&self.arm7)?).into(),
-            };
+            create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(plain_arm7i.code(&plain_arm7)?)?;
+            let arm7i_build_config =
+                DsiProgramBuildConfig { offsets: *plain_arm7i.offsets(), compressed: dsi.arm7i.is_compressed(&self.arm7)? };
             serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm7i_config))?, &arm7i_build_config)?;
+
+            // --------------------- Save ARM7i autoloads ---------------------
+            for autoload in plain_arm7i.autoloads(&plain_arm7)? {
+                let (bin_path, config_path) = match autoload.kind() {
+                    raw::Arm7iAutoloadKind::Main => (path.join(&config.arm7i_main.bin), path.join(&config.arm7i_main.config)),
+                    raw::Arm7iAutoloadKind::Swram => {
+                        (path.join(&config.arm7i_swram.bin), path.join(&config.arm7i_swram.config))
+                    }
+                };
+                create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
+                serde_saphyr::to_io_writer(&mut create_file_and_dirs(config_path)?, autoload.info())?;
+            }
         }
 
         // --------------------- Save ARM7 program ---------------------
@@ -1174,8 +1240,11 @@ impl<'a> Rom<'a> {
         let config = RomConfigDsi {
             arm9i_bin: "dsi/arm9i.bin".into(),
             arm9i_config: "dsi/arm9i.yaml".into(),
+            arm9i_main: RomConfigDsiAutoload { bin: "dsi/arm9i_main.bin".into(), config: "dsi/arm9i_main.yaml".into() },
             arm7i_bin: "dsi/arm7i.bin".into(),
             arm7i_config: "dsi/arm7i.yaml".into(),
+            arm7i_main: RomConfigDsiAutoload { bin: "dsi/arm7i_main.bin".into(), config: "dsi/arm7i_main.yaml".into() },
+            arm7i_swram: RomConfigDsiAutoload { bin: "dsi/arm7i_swram.bin".into(), config: "dsi/arm7i_swram.yaml".into() },
             region_padding: "dsi/region_padding.bin".into(),
             alignment: rom.dsi_alignments()?,
             padding: rom.dsi_padding_values()?,

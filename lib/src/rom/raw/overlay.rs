@@ -2,6 +2,7 @@ use std::{fmt::Display, mem::size_of};
 
 use bitfield_struct::bitfield;
 use bytemuck::{Pod, Zeroable};
+use serde::Serialize;
 use snafu::{Backtrace, Snafu};
 
 use super::{RawArm9Error, RawHeaderError};
@@ -12,7 +13,7 @@ use crate::{
 
 /// An entry in an overlay table. This is the raw struct, see the plain one [here](super::super::Overlay).
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
+#[derive(Clone, Copy, Zeroable, Pod, Serialize)]
 pub struct Overlay {
     /// Overlay ID.
     pub id: u32,
@@ -133,6 +134,7 @@ impl Display for DisplayOverlay<'_> {
 
 /// Overlay flags and compressed size.
 #[bitfield(u32)]
+#[derive(Serialize)]
 pub struct OverlayFlags {
     /// Compressed size, zero if not compressed.
     #[bits(24)]

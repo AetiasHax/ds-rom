@@ -162,7 +162,9 @@ impl AutoloadInfoEntry {
         .fail()
     }
 
-    fn parse_list_with_layout(data: &'_ [u8], layout: AutoloadInfoLayout) -> Vec<Self> {
+    /// Parses the autoload list with an assumed layout. To automatically detect the correct layout,
+    /// see [`Self::parse_list`].
+    pub fn parse_list_with_layout(data: &'_ [u8], layout: AutoloadInfoLayout) -> Vec<Self> {
         data.chunks_exact(layout.entry_size()).filter_map(|chunk| Self::parse_entry(chunk, layout)).collect()
     }
 

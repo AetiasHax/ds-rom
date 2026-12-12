@@ -1,14 +1,17 @@
-use std::{borrow::Cow, marker::PhantomData};
+use std::{backtrace::Backtrace, borrow::Cow, marker::PhantomData};
 
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
 use crate::{
     compress::lz77::{Lz77, Lz77CompressError, Lz77DecompressError},
-    error::{DataOutOfBoundsError, OverflowError},
+    error::{DataOutOfBoundsError, OverflowError, slice_data},
     rom::{
-        Arm7, Arm9,
-        raw::{DsiBuildInfo, Header, RawDsiBuildInfoError},
+        Arm7, Arm9, DsiAutoload, DsiAutoloadError,
+        raw::{
+            AutoloadInfoEntry, AutoloadInfoLayout, DsiAutoloadInfo, DsiAutoloadInfoError, DsiAutoloadKind, DsiBuildInfo,
+            Header, RawDsiBuildInfoError,
+        },
     },
     util::private::Sealed,
 };
@@ -42,6 +45,23 @@ pub struct DsiProgram<'a, P: DsProgram> {
 pub type Arm9i<'a> = DsiProgram<'a, Arm9<'a>>;
 /// ARM7i program.
 pub type Arm7i<'a> = DsiProgram<'a, Arm7<'a>>;
+
+/// Errors related to [`DsiProgram::with_autoloads`].
+#[derive(Debug, Snafu)]
+pub enum DsiProgramError {
+    /// See [`DsiBuildInfoError`]
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// See [`OverflowError`].
+    #[snafu(transparent)]
+    Overflow {
+        /// Source error.
+        source: OverflowError,
+    },
+}
 
 /// Errors related to [`DsiProgram::build_info`] and [`DsiProgram::build_info_mut`].
 #[derive(Debug, Snafu)]
@@ -89,7 +109,79 @@ pub enum DsiProgramCompressError {
     },
 }
 
-/// Options for [`DsiProgram::with_options`].
+/// Errors related to [`DsiProgram::autoload_infos`].
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum DsiProgramAutoloadError {
+    /// See [`DsiBuildInfoError`].
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// Occurs when trying to access autoload blocks while the DSi program is compressed.
+    #[snafu(display("DSi program must be decompressed before accessing autoload blocks:\n{backtrace}"))]
+    Compressed {
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// See [`OverflowError`].
+    #[snafu(transparent)]
+    Overflow {
+        /// Source error.
+        source: OverflowError,
+    },
+    /// See [`DataOutOfBoundsError`]
+    #[snafu(transparent)]
+    DataOutOfBounds {
+        /// Source error.
+        source: DataOutOfBoundsError,
+    },
+    /// See [`DsiAutoloadError`]
+    #[snafu(transparent)]
+    DsiAutoload {
+        /// Source error.
+        source: DsiAutoloadError,
+    },
+    /// See [`DsiAutoloadInfoError`]
+    #[snafu(transparent)]
+    DsiAutoloadInfo {
+        /// Source error.
+        source: DsiAutoloadInfoError,
+    },
+}
+
+/// Errors related to [`DsiProgram::code`] and [`DsiProgram::is_blank`].
+#[derive(Debug, Snafu)]
+#[snafu(module)]
+pub enum DsiProgramCodeError {
+    /// Occurs when trying to access the code while the DSi program is compressed.
+    #[snafu(display("DSi program must be decompressed before accessing its code:\n{backtrace}"))]
+    Compressed {
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// See [`DsiBuildInfoError`].
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// See [`OverflowError`].
+    #[snafu(transparent)]
+    Overflow {
+        /// Source error.
+        source: OverflowError,
+    },
+    /// See [`DataOutOfBoundsError`]
+    #[snafu(transparent)]
+    DataOutOfBounds {
+        /// Source error.
+        source: DataOutOfBoundsError,
+    },
+}
+
+/// Options for [`DsiProgram::with_autoloads`].
 pub struct DsiProgramOptions {
     /// Whether the program was compressed originally.
     pub originally_compressed: bool,
@@ -108,8 +200,40 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
     }
 
     /// Creates a new [`DsiProgram`] from decrypted data.
-    pub fn with_options<T: Into<Cow<'a, [u8]>>>(data: T, offsets: DsiProgramOffsets, options: DsiProgramOptions) -> Self {
-        Self { data: data.into(), offsets, originally_compressed: options.originally_compressed, _marker: PhantomData }
+    pub fn with_autoloads(
+        mut data: Vec<u8>,
+        ds_program: &mut P,
+        autoloads: &[DsiAutoload<P>],
+        offsets: DsiProgramOffsets,
+        options: DsiProgramOptions,
+    ) -> Result<Self, DsiProgramError> {
+        let autoload_blocks = (data.len() as u32)
+            .checked_add(offsets.base_address)
+            .ok_or_else(|| OverflowError::new("DSi autoload blocks offset"))?;
+
+        for autoload in autoloads {
+            data.extend(autoload.full_data());
+        }
+
+        let autoload_infos_start = (data.len() as u32)
+            .checked_add(offsets.base_address)
+            .ok_or_else(|| OverflowError::new("DSi autoload infos start offset"))?;
+        for autoload in autoloads {
+            data.extend(autoload.info().list_entry.to_bytes());
+        }
+        let autoload_infos_end = (data.len() as u32)
+            .checked_add(offsets.base_address)
+            .ok_or_else(|| OverflowError::new("DSi autoload infos end offset"))?;
+
+        let program =
+            Self { data: data.into(), offsets, originally_compressed: options.originally_compressed, _marker: PhantomData };
+
+        let build_info = program.build_info_mut(ds_program)?;
+        build_info.autoload_blocks = autoload_blocks;
+        build_info.autoload_infos_start = autoload_infos_start;
+        build_info.autoload_infos_end = autoload_infos_end;
+
+        Ok(program)
     }
 
     /// De/encrypts the Modcrypt area at the start of this program in place. AES-CTR is symmetric, so this both encrypts and
@@ -243,10 +367,107 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
     pub fn originally_compressed(&self) -> bool {
         self.originally_compressed
     }
+
+    fn get_autoload_info_entries(&self, build_info: &DsiBuildInfo) -> Result<Vec<AutoloadInfoEntry>, DsiProgramAutoloadError> {
+        let start = build_info
+            .autoload_infos_start
+            .checked_sub(self.base_address())
+            .ok_or_else(|| OverflowError::new("DSi autoload list start"))?;
+        let end = build_info
+            .autoload_infos_end
+            .checked_sub(self.base_address())
+            .ok_or_else(|| OverflowError::new("DSi autoload list end"))?;
+        let autoload_infos = slice_data(&self.data, start..end, || "DSi autoload list")?;
+        Ok(AutoloadInfoEntry::parse_list_with_layout(autoload_infos, AutoloadInfoLayout::Extended))
+    }
+
+    /// Returns the autoload infos of this [`DsiProgram`].
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if [`Self::build_info`] fails or this DSi program is compressed.
+    pub fn autoload_infos(&self, ds_program: &'a P) -> Result<Vec<DsiAutoloadInfo<P>>, DsiProgramAutoloadError> {
+        let build_info = self.build_info(ds_program)?;
+        if build_info.is_compressed() {
+            dsi_program_autoload_error::CompressedSnafu {}.fail()?;
+        }
+        Ok(self
+            .get_autoload_info_entries(build_info)?
+            .iter()
+            .map(|entry| DsiAutoloadInfo::new(*entry))
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Returns the autoloads of this [`DsiProgram`].
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if [`Self::build_info`] or [`Self::get_autoload_infos`] fails or this ARM9 program
+    /// is compressed.
+    pub fn autoloads(&self, ds_program: &'a P) -> Result<Box<[DsiAutoload<'_, P>]>, DsiProgramAutoloadError> {
+        let build_info = self.build_info(ds_program)?;
+        if build_info.is_compressed() {
+            dsi_program_autoload_error::CompressedSnafu {}.fail()?;
+        }
+        let autoload_infos = self.autoload_infos(ds_program)?;
+
+        let mut autoloads = vec![];
+        let mut load_offset = build_info
+            .autoload_blocks
+            .checked_sub(self.base_address())
+            .ok_or_else(|| OverflowError::new("first DSi autoload block offset"))?;
+        for autoload_info in autoload_infos {
+            let start = load_offset;
+            let end = start
+                .checked_add(autoload_info.code_size())
+                .ok_or_else(|| OverflowError::new("DSi autoload block end offset"))?;
+            let data = slice_data(&self.data, start..end, || "DSi autoload block")?;
+            let code_size = autoload_info.code_size();
+            autoloads.push(DsiAutoload::new(data, autoload_info)?);
+            load_offset =
+                load_offset.checked_add(code_size).ok_or_else(|| OverflowError::new("next DSi autoload block offset"))?;
+        }
+
+        Ok(autoloads.into_boxed_slice())
+    }
+
+    /// Returns the code of this DSi program. Note that retail DSi titles do not use this region,
+    /// see [`Self::is_blank`].
+    ///
+    /// # Errors
+    ///
+    /// This function will return an error if [`Self::build_info`] fails or this DSi program is
+    /// compressed.
+    pub fn code(&self, ds_program: &'a P) -> Result<&[u8], DsiProgramCodeError> {
+        let build_info = self.build_info(ds_program)?;
+        if build_info.is_compressed() {
+            dsi_program_code_error::CompressedSnafu {}.fail()?;
+        }
+        let size = build_info
+            .autoload_blocks
+            .checked_sub(self.base_address())
+            .ok_or_else(|| OverflowError::new("DSi program code size"))?;
+        let data = slice_data(&self.data, ..size, || "DSi program code")?;
+        Ok(data)
+    }
+
+    /// Returns `true` if the code consists of at most 4 bytes, which is the case for retail DSi
+    /// titles.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::code`].
+    pub fn is_blank(&self, ds_program: &'a P) -> Result<bool, DsiProgramCodeError> {
+        let code = self.code(ds_program)?;
+        Ok(code.len() <= 4)
+    }
 }
 
 /// Utility trait for [`DsiProgram`], implemented by [`Arm9`] and [`Arm7`].
 pub trait DsProgram: Sealed {
+    /// The [`DsiAutoloadKind`]s that exists for the corresponding DSi program.
+    type DsiAutoloadKind: DsiAutoloadKind;
+
     /// Creates a [`Modcrypt`] counter.
     fn modcrypt_counter(header: &Header) -> [u8; 16];
     /// Returns a reference to the build info.

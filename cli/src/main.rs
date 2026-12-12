@@ -79,7 +79,7 @@ pub fn print_hex(data: &[u8], raw: bool, base: u32) -> Result<()> {
             write!(stdout, "  ")?;
             for &byte in chunk {
                 let ch = char::from(byte);
-                write!(stdout, "{}", if ch.is_ascii_graphic() { ch } else { '.' })?;
+                write!(stdout, "{}", if ch.is_ascii_graphic() || ch == ' ' { ch } else { '.' })?;
             }
             writeln!(stdout)?;
         }

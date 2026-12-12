@@ -21,7 +21,7 @@ use crate::{
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
     rom::{
         AutoloadError, DsProgram, DsiBuildInfoError, LibraryEntry,
-        raw::{DsiBuildInfo, Header},
+        raw::{Arm9iAutoloadKind, DsiBuildInfo, Header},
     },
     util::private::Sealed,
 };
@@ -289,7 +289,7 @@ pub struct Arm9Options {
 }
 
 /// Options for [`Arm9::with_autoloads`].
-pub struct Arm9WithTcmsOptions {
+pub struct Arm9WithAutoloadsOptions {
     /// Whether the program was compressed originally.
     pub originally_compressed: bool,
     /// Whether the program was encrypted originally.
@@ -299,6 +299,10 @@ pub struct Arm9WithTcmsOptions {
     /// Whether the program has an [`Arm9Footer`](super::raw::Arm9Footer).
     pub has_footer: bool,
 }
+
+/// Options for [`Arm9::with_autoloads`].
+#[deprecated(note = "use Arm9WithAutoloadsOptions instead")]
+pub type Arm9WithTcmsOptions = Arm9WithAutoloadsOptions;
 
 impl<'a> Arm9<'a> {
     /// Creates a new ARM9 program from raw data.
@@ -330,7 +334,7 @@ impl<'a> Arm9<'a> {
         mut data: Vec<u8>,
         autoloads: &[Autoload],
         offsets: Arm9Offsets,
-        options: Arm9WithTcmsOptions,
+        options: Arm9WithAutoloadsOptions,
     ) -> Result<Self, Arm9AutoloadError> {
         let autoload_blocks = (data.len() as u32)
             .checked_add(offsets.base_address)
@@ -350,7 +354,7 @@ impl<'a> Arm9<'a> {
             .checked_add(offsets.base_address)
             .ok_or_else(|| OverflowError::new("autoload infos end offset"))?;
 
-        let Arm9WithTcmsOptions { originally_compressed, originally_encrypted, dsprot_state, has_footer } = options;
+        let Arm9WithAutoloadsOptions { originally_compressed, originally_encrypted, dsprot_state, has_footer } = options;
         let mut arm9 =
             Self { data: data.into(), offsets, originally_compressed, originally_encrypted, dsprot_state, has_footer };
 
@@ -987,6 +991,8 @@ impl AsRef<[u8]> for Arm9<'_> {
 impl Sealed for Arm9<'_> {}
 
 impl DsProgram for Arm9<'_> {
+    type DsiAutoloadKind = Arm9iAutoloadKind;
+
     fn modcrypt_counter(header: &Header) -> [u8; 16] {
         Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area)
     }
