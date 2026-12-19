@@ -440,6 +440,10 @@ impl<'a> FileSystem<'a> {
             return Ok(None);
         };
 
+        Ok(Some(self.do_build_subtable(parent, first_file_id)?))
+    }
+
+    fn do_build_subtable(&self, parent: &Dir, first_file_id: u16) -> Result<FntSubtable<'a>, FileBuildError> {
         let mut data = vec![];
 
         for &child in &parent.children {
@@ -463,22 +467,22 @@ impl<'a> FileSystem<'a> {
             }
         }
 
-        Ok(Some(FntSubtable {
+        Ok(FntSubtable {
             directory: Cow::Owned(FntDirectory { subtable_offset: 0, first_file_id, parent_id: parent.parent_id }),
             data: Cow::Owned(data),
-        }))
+        })
     }
 
-    fn build_fnt_recursive(&'a self, subtables: &mut Vec<FntSubtable<'a>>, parent_id: u16) -> Result<(), FileBuildError> {
-        let parent = &self.dir(parent_id).ok_or_else(|| ItemMissingSnafu { id: parent_id }.build())?;
+    fn build_fnt_recursive(&'a self, subtables: &mut Vec<FntSubtable<'a>>, parent: &Dir) -> Result<(), FileBuildError> {
         let Some(subtable) = self.build_subtable(parent)? else {
             // Parent is empty
             return Ok(());
         };
         subtables.push(subtable);
-        for child in &parent.children {
-            if Self::is_dir(*child) {
-                self.build_fnt_recursive(subtables, *child)?;
+        for &child in &parent.children {
+            if Self::is_dir(child) {
+                let parent = self.dir(child).ok_or_else(|| ItemMissingSnafu { id: child }.build())?;
+                self.build_fnt_recursive(subtables, parent)?;
             }
         }
         Ok(())
@@ -492,7 +496,13 @@ impl<'a> FileSystem<'a> {
     /// [`MAX_SUBTABLES`](super::raw::MAX_SUBTABLES) directories.
     pub fn build_fnt(&self) -> Result<Fnt<'_>, FileBuildError> {
         let mut subtables = vec![];
-        self.build_fnt_recursive(&mut subtables, ROOT_DIR_ID)?;
+        let parent = self.dir(ROOT_DIR_ID).ok_or_else(|| ItemMissingSnafu { id: ROOT_DIR_ID }.build())?;
+        self.build_fnt_recursive(&mut subtables, parent)?;
+        // An "empty" FNT still has one subtable entry for the root, so that the number of subtable
+        // entries can be read when the title is launched
+        if subtables.is_empty() {
+            subtables.push(self.do_build_subtable(parent, 0)?);
+        }
         Ok(Fnt::new(subtables)?)
     }
 
