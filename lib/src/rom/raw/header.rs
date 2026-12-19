@@ -271,7 +271,7 @@ pub enum RawHeaderError {
 impl Header {
     /// Returns the version of this [`Header`].
     pub fn version(&self) -> HeaderVersion {
-        if self.has_dsi_area() {
+        if self.has_dsi_fields() {
             HeaderVersion::Dsi
         } else if self.dsi_flags_2.0 != 0 {
             HeaderVersion::DsPostDsi
@@ -283,6 +283,11 @@ impl Header {
     /// Returns whether this ROM has a DSi area, which holds the ARM9i/ARM7i programs and the digest tables.
     pub fn has_dsi_area(&self) -> bool {
         self.unitcode & 2 != 0 && self.arm9i.size != 0
+    }
+
+    /// Returns whether this header contains DSi-specific fields.
+    pub fn has_dsi_fields(&self) -> bool {
+        self.dsi_flags.dsi_title()
     }
 
     /// Returns a [`Modcrypt`] instance using values from this [`Header`].
@@ -398,7 +403,7 @@ impl Display for DisplayHeader<'_> {
         writeln!(f, "{i}Debug size .............. : {:#x}", header.debug_size)?;
         writeln!(f, "{i}Debug RAM address ....... : {:#x}", header.debug_ram_addr)?;
         writeln!(f, "{i}Header size ............. : {:#x}", header.header_size)?;
-        if header.has_dsi_area() {
+        if header.has_dsi_fields() {
             let next_indent = self.indent.saturating_add(2);
             writeln!(f, "{i}ARM9i program\n{}", header.arm9i.display(next_indent))?;
             writeln!(f, "{i}ARM9i build info offset : {:#x}", header.arm9i_build_info_offset)?;

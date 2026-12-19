@@ -414,7 +414,7 @@ impl Header {
             header.rsa_sha1.copy_from_slice(&ds_post_dsi.rsa_sha1);
         }
 
-        if let (Some(dsi), Some(context)) = (&self.dsi, &context.dsi) {
+        if let Some(dsi) = &self.dsi {
             header.dsi_flags = dsi.dsi_flags;
             header.memory_banks_wram = dsi.memory_banks_wram;
             header.memory_banks_arm9 = dsi.memory_banks_arm9;
@@ -423,8 +423,6 @@ impl Header {
             header.region_flags = dsi.region_flags;
             header.access_control = dsi.access_control;
             header.arm7_scfg_ext7_setting = dsi.arm7_scfg_ext7_setting;
-            header.ds_rom_region_end = context.ds_rom_region_end;
-            header.dsi_rom_region_end = context.dsi_rom_region_end;
             header.digest_sector_size = dsi.digest.sector_size;
             header.digest_sector_count = dsi.digest.block_sector_count;
             header.sd_shared2_0000_size = dsi.sd_shared2_0000_size;
@@ -444,26 +442,31 @@ impl Header {
             gamecode_rev.0.reverse();
             header.gamecode_rev = gamecode_rev;
 
-            header.arm9i = context.arm9i;
-            header.arm7i = context.arm7i;
-            header.arm9i_build_info_offset = context.arm9i_build_info_offset;
-            header.arm7i_build_info_offset = context.arm7i_build_info_offset;
-            header.modcrypt_area_1 = context.modcrypt_area_1;
-            header.modcrypt_area_2 = context.modcrypt_area_2;
-            header.digest_ds_area = context.digest_ds_area;
-            header.digest_dsi_area = context.digest_dsi_area;
-            header.digest_sector_hashtable = context.digest_sector_hashtable;
-            header.digest_block_hashtable = context.digest_block_hashtable;
-            header.rom_size_dsi = context.rom_size_dsi;
-            header.banner_size = context.banner_size;
+            if let Some(context) = &context.dsi {
+                header.ds_rom_region_end = context.ds_rom_region_end;
+                header.dsi_rom_region_end = context.dsi_rom_region_end;
 
-            header.sha1_hmac_banner = context.sha1_hmac_banner;
-            header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
-            header.sha1_hmac_arm9 = context.sha1_hmac_arm9;
-            header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
-            header.sha1_hmac_digest = context.sha1_hmac_digest;
-            header.sha1_hmac_arm9i = context.sha1_hmac_arm9i;
-            header.sha1_hmac_arm7i = context.sha1_hmac_arm7i;
+                header.arm9i = context.arm9i;
+                header.arm7i = context.arm7i;
+                header.arm9i_build_info_offset = context.arm9i_build_info_offset;
+                header.arm7i_build_info_offset = context.arm7i_build_info_offset;
+                header.modcrypt_area_1 = context.modcrypt_area_1;
+                header.modcrypt_area_2 = context.modcrypt_area_2;
+                header.digest_ds_area = context.digest_ds_area;
+                header.digest_dsi_area = context.digest_dsi_area;
+                header.digest_sector_hashtable = context.digest_sector_hashtable;
+                header.digest_block_hashtable = context.digest_block_hashtable;
+                header.rom_size_dsi = context.rom_size_dsi;
+                header.banner_size = context.banner_size;
+
+                header.sha1_hmac_banner = context.sha1_hmac_banner;
+                header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
+                header.sha1_hmac_arm9 = context.sha1_hmac_arm9;
+                header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
+                header.sha1_hmac_digest = context.sha1_hmac_digest;
+                header.sha1_hmac_arm9i = context.sha1_hmac_arm9i;
+                header.sha1_hmac_arm7i = context.sha1_hmac_arm7i;
+            }
         }
 
         #[allow(clippy::indexing_slicing)] // upper bound is inside the header
