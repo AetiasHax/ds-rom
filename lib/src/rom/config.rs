@@ -23,9 +23,9 @@ pub struct RomConfig {
     pub arm7_config: PathBuf,
 
     /// Path to ITCM files
-    pub itcm: RomConfigAutoload,
+    pub itcm: Option<RomConfigAutoload>,
     /// Path to DTCM files
-    pub dtcm: RomConfigAutoload,
+    pub dtcm: Option<RomConfigAutoload>,
     /// Path to unknown autoloads
     #[serde(skip_serializing_if = "Vec::is_empty", default = "Vec::new")]
     pub unknown_autoloads: Vec<RomConfigUnknownAutoload>,

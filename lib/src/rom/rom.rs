@@ -35,8 +35,8 @@ use crate::{
         DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
         HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
         raw::{
-            DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError, RawMultibootSignatureError,
-            RawOverlayError,
+            AutoloadKind, DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError,
+            RawMultibootSignatureError, RawOverlayError,
         },
     },
     writer::{ByteWriter, ByteWriterError, align_up},
@@ -427,10 +427,10 @@ pub enum RomSaveError {
         backtrace: Backtrace,
     },
     /// Occurs when an autoload was not found in the config.
-    #[snafu(display("autoload index {index} not found in config:\n{backtrace}"))]
+    #[snafu(display("autoload {kind} not found in config:\n{backtrace}"))]
     AutoloadNotFound {
         /// The index of the autoload that was missing.
-        index: u32,
+        kind: AutoloadKind,
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
     },
@@ -607,15 +607,19 @@ impl<'a> Rom<'a> {
         // --------------------- Load autoloads ---------------------
         let mut autoloads = vec![];
 
-        let itcm = read_file(path.join(&config.itcm.bin))?;
-        let itcm_info = serde_saphyr::from_reader(open_file(path.join(&config.itcm.config))?)?;
-        let itcm = Autoload::new(itcm, itcm_info)?;
-        autoloads.push(itcm);
+        if let Some(itcm_config) = &config.itcm {
+            let itcm = read_file(path.join(&itcm_config.bin))?;
+            let itcm_info = serde_saphyr::from_reader(open_file(path.join(&itcm_config.config))?)?;
+            let itcm = Autoload::new(itcm, itcm_info)?;
+            autoloads.push(itcm);
+        }
 
-        let dtcm = read_file(path.join(&config.dtcm.bin))?;
-        let dtcm_info = serde_saphyr::from_reader(open_file(path.join(&config.dtcm.config))?)?;
-        let dtcm = Autoload::new(dtcm, dtcm_info)?;
-        autoloads.push(dtcm);
+        if let Some(dtcm_config) = &config.dtcm {
+            let dtcm = read_file(path.join(&dtcm_config.bin))?;
+            let dtcm_info = serde_saphyr::from_reader(open_file(path.join(&dtcm_config.config))?)?;
+            let dtcm = Autoload::new(dtcm, dtcm_info)?;
+            autoloads.push(dtcm);
+        }
 
         for unknown_autoload in &config.unknown_autoloads {
             let autoload = read_file(path.join(&unknown_autoload.files.bin))?;
@@ -952,16 +956,29 @@ impl<'a> Rom<'a> {
 
         // --------------------- Save autoloads ---------------------
         for autoload in plain_arm9.autoloads()?.iter() {
-            let (bin_path, config_path) = match autoload.kind() {
-                raw::AutoloadKind::Itcm => (path.join(&self.config.itcm.bin), path.join(&self.config.itcm.config)),
-                raw::AutoloadKind::Dtcm => (path.join(&self.config.dtcm.bin), path.join(&self.config.dtcm.config)),
+            let kind = autoload.kind();
+            let (bin_path, config_path) = match kind {
+                raw::AutoloadKind::Itcm => {
+                    if let Some(itcm) = &self.config.itcm {
+                        (path.join(&itcm.bin), path.join(&itcm.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
+                raw::AutoloadKind::Dtcm => {
+                    if let Some(dtcm) = &self.config.dtcm {
+                        (path.join(&dtcm.bin), path.join(&dtcm.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
                 raw::AutoloadKind::Unknown(index) => {
                     let unknown_autoload = self
                         .config
                         .unknown_autoloads
                         .iter()
                         .find(|autoload| autoload.index == index)
-                        .ok_or_else(|| AutoloadNotFoundSnafu { index }.build())?;
+                        .ok_or_else(|| AutoloadNotFoundSnafu { kind }.build())?;
                     (path.join(&unknown_autoload.files.bin), path.join(&unknown_autoload.files.config))
                 }
             };
@@ -1122,6 +1139,8 @@ impl<'a> Rom<'a> {
         let arm7_overlays = OverlayTable::parse_arm7(arm7_overlays, rom)?;
 
         let autoloads = decompressed_arm9.autoloads()?;
+        let itcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Itcm);
+        let dtcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Dtcm);
         let unknown_autoloads = autoloads
             .iter()
             .filter_map(|autoload| {
@@ -1183,9 +1202,9 @@ impl<'a> Rom<'a> {
             arm9_config: "arm9/arm9.yaml".into(),
             arm7_bin: "arm7/arm7.bin".into(),
             arm7_config: "arm7/arm7.yaml".into(),
-            itcm: RomConfigAutoload { bin: "arm9/itcm.bin".into(), config: "arm9/itcm.yaml".into() },
+            itcm: itcm_exists.then(|| RomConfigAutoload { bin: "arm9/itcm.bin".into(), config: "arm9/itcm.yaml".into() }),
             unknown_autoloads,
-            dtcm: RomConfigAutoload { bin: "arm9/dtcm.bin".into(), config: "arm9/dtcm.yaml".into() },
+            dtcm: dtcm_exists.then(|| RomConfigAutoload { bin: "arm9/dtcm.bin".into(), config: "arm9/dtcm.yaml".into() }),
             arm9_overlays: if arm9_overlays.is_empty() {
                 None
             } else {
