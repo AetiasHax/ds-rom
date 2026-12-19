@@ -1,14 +1,15 @@
 #![allow(clippy::panic_in_result_fn)]
 
-use std::{ffi::OsStr, path::PathBuf};
+use std::{ffi::OsStr, fs::File, io::Read, path::PathBuf};
 
 use anyhow::{Result, anyhow};
-use ds_rom::crypto::blowfish::BlowfishKey;
+use ds_rom::crypto::{blowfish::BlowfishKey, hmac_sha1::HmacSha1};
 
 #[allow(unused)]
 pub struct RomsTest {
     pub roms_dir: PathBuf,
     pub key: BlowfishKey,
+    pub hmac_sha1: Option<HmacSha1>,
 }
 
 impl RomsTest {
@@ -21,7 +22,17 @@ impl RomsTest {
 
         let key = BlowfishKey::from_arm7_bios_path(arm7_bios)?;
 
-        Ok(Self { roms_dir, key })
+        let hmac_sha1_key = roms_dir.join("hmac_sha1_key.bin");
+        let hmac_sha1 = if hmac_sha1_key.exists() && hmac_sha1_key.is_file() {
+            let mut file = File::open(hmac_sha1_key)?;
+            let mut key = [0u8; 64];
+            file.read_exact(&mut key)?;
+            Some(HmacSha1::new(key))
+        } else {
+            None
+        };
+
+        Ok(Self { roms_dir, key, hmac_sha1 })
     }
 
     pub fn roms(&self) -> Result<Vec<PathBuf>> {

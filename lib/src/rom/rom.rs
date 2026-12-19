@@ -33,9 +33,9 @@ use crate::{
         Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DsProgram, DsiAutoload, DsiAutoloadError,
         DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError, DsiProgramError,
         DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
-        FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
+        FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload, SECURE_AREA_SIZE,
         raw::{
-            AutoloadKind, DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError,
+            AutoloadKind, DSI_REGION_UNIT, FileAlloc, HeaderVersion, MultibootSignature, RawArm7Error, RawDsiProgramError,
             RawMultibootSignatureError, RawOverlayError,
         },
     },
@@ -267,7 +267,7 @@ pub enum RomBuildError {
         backtrace: Backtrace,
     },
     /// Occurs when a DSi ROM is built without the SHA1-HMAC key needed for its digest tables and content hashes.
-    #[snafu(display("a DSi ROM needs an ARM9 SHA1-HMAC key to compute its digest tables:\n{backtrace}"))]
+    #[snafu(display("a DSi ROM needs an ARM9 SHA1-HMAC key to compute digests and hashes:\n{backtrace}"))]
     DsiHmacSha1KeyNeeded {
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
@@ -1424,9 +1424,30 @@ impl<'a> Rom<'a> {
         writer.set_position(fat_offset)?;
         writer.copy(bytemuck::cast_slice(&file_allocs))?;
 
-        // --------------------- Write DSi area ---------------------
-        writer.set_position(ntr_region_end)?;
-        context.dsi = self.build_dsi_area(&mut writer, &mut context, key, &banner, arm9_offset)?;
+        if self.header.version() >= HeaderVersion::Dsi {
+            // --------------------- ARM9/ARM7 SHA1-HMACs ---------------------
+            let Some(hmac_sha1) = &self.hmac_sha1 else {
+                return DsiHmacSha1KeyNeededSnafu {}.fail();
+            };
+            let Some(key) = key else {
+                return DsiBlowfishKeyNeededSnafu {}.fail();
+            };
+
+            // The ARM9 hashes cover the secure area encrypted, which is not how every dump stores it.
+            let gamecode = self.header.original.gamecode;
+            let encrypted_secure_area = self.arm9.encrypted_secure_area(key, gamecode.to_le_u32())?;
+            let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
+            #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
+            arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
+
+            let sha1_hmac_arm9_with_secure_area = hmac_sha1.compute(&arm9_with_secure_area);
+            let sha1_hmac_arm7 = hmac_sha1.compute(self.arm7.full_data());
+            context.dsi_header = Some(DsiHeaderBuildContext { sha1_hmac_arm9_with_secure_area, sha1_hmac_arm7 });
+
+            // --------------------- Write DSi area ---------------------
+            writer.set_position(ntr_region_end)?;
+            context.dsi = self.build_dsi_area(&mut writer, &mut context, &banner, arm9_offset, &encrypted_secure_area)?;
+        }
 
         // --------------------- Write padding ---------------------
         writer.align(self.config.padding.rom, padded_rom_size(writer.position())?)?;
@@ -1443,9 +1464,9 @@ impl<'a> Rom<'a> {
         &self,
         writer: &mut ByteWriter,
         context: &mut BuildContext,
-        key: Option<&BlowfishKey>,
         banner: &raw::Banner<'_>,
         arm9_offset: u32,
+        encrypted_secure_area: &[u8],
     ) -> Result<Option<DsiBuildContext>, RomBuildError> {
         let (dsi, config, header_ds_post_dsi, header_dsi) =
             match (&self.dsi, &self.config.dsi, &self.header.ds_post_dsi, &self.header.dsi) {
@@ -1457,9 +1478,6 @@ impl<'a> Rom<'a> {
             };
         let Some(hmac_sha1) = &self.hmac_sha1 else {
             return DsiHmacSha1KeyNeededSnafu {}.fail();
-        };
-        let Some(key) = key else {
-            return DsiBlowfishKeyNeededSnafu {}.fail();
         };
 
         let params = header_dsi.digest;
@@ -1559,18 +1577,8 @@ impl<'a> Rom<'a> {
         writer.fill(config.padding.rom_size_dsi, dsi_gap as usize)?;
 
         // --------------------- Content SHA1-HMACs ---------------------
-        // The ARM9 hashes cover the secure area encrypted, which is not how every dump stores it.
-        let gamecode = self.header.original.gamecode;
-        let encrypted_secure_area = self.arm9.encrypted_secure_area(key, gamecode.to_le_u32())?;
-        let secure_area_size = encrypted_secure_area.len();
-        let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
         #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-        arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[secure_area_size..]);
-
-        let sha1_hmac_arm9_with_secure_area = hmac_sha1.compute(&arm9_with_secure_area);
-        #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-        let sha1_hmac_arm9 = hmac_sha1.compute(&arm9_with_secure_area[secure_area_size..]);
-        let sha1_hmac_arm7 = hmac_sha1.compute(self.arm7.full_data());
+        let sha1_hmac_arm9 = hmac_sha1.compute(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
         let sha1_hmac_banner = hmac_sha1.compute(banner.full_data());
         let sha1_hmac_arm9i = hmac_sha1.compute(dsi.arm9i.full_data());
         let sha1_hmac_arm7i = hmac_sha1.compute(dsi.arm7i.full_data());
@@ -1578,8 +1586,8 @@ impl<'a> Rom<'a> {
         // --------------------- Digest tables ---------------------
         // Swap the encrypted secure area in, hash the ROM as the DSi expects to see it, then put the ROM back.
         #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // secure area is always written at this point
-        let original_secure_area = writer.data()[arm9_offset as usize..arm9_offset as usize + secure_area_size].to_vec();
-        writer.copy_to(&encrypted_secure_area, arm9_offset)?;
+        let original_secure_area = writer.data()[arm9_offset as usize..arm9_offset as usize + SECURE_AREA_SIZE].to_vec();
+        writer.copy_to(encrypted_secure_area, arm9_offset)?;
         let digest = Digest::compute(
             hmac_sha1,
             &params,
@@ -1593,22 +1601,31 @@ impl<'a> Rom<'a> {
         let mut modcrypt_area_1 = TableOffset::default();
         let mut modcrypt_area_2 = TableOffset::default();
         if dsi.arm9i.is_modcrypted() || dsi.arm7i.is_modcrypted() {
+            let gamecode = self.header.original.gamecode;
             let modcrypt = if header_dsi.dsi_flags.modcrypt_debug_key() || header_ds_post_dsi.dsi_flags_2.developer_app() {
                 let key = self.header.build_modcrypt_debug_key()?;
                 Modcrypt::debug(&key)
             } else {
                 Modcrypt::retail(gamecode.0, &sha1_hmac_arm9i)
             };
+            #[allow(clippy::unwrap_used)] // context.dsi_header is always set before this function
+            let header_context = context.dsi_header.as_ref().unwrap();
             modcrypt_area_1 = encrypt_dsi_program(
                 writer,
                 &modcrypt,
                 &dsi.arm9i,
                 layout.arm9i_offset,
-                &sha1_hmac_arm9_with_secure_area,
+                &header_context.sha1_hmac_arm9_with_secure_area,
                 "ARM9i",
             )?;
-            modcrypt_area_2 =
-                encrypt_dsi_program(writer, &modcrypt, &dsi.arm7i, layout.arm7i_offset, &sha1_hmac_arm7, "ARM7i")?;
+            modcrypt_area_2 = encrypt_dsi_program(
+                writer,
+                &modcrypt,
+                &dsi.arm7i,
+                layout.arm7i_offset,
+                &header_context.sha1_hmac_arm7,
+                "ARM7i",
+            )?;
         }
 
         // --------------------- Fill in the digest tables ---------------------
@@ -1649,12 +1666,9 @@ impl<'a> Rom<'a> {
             digest_sector_hashtable: TableOffset { offset: sector_hashtable_offset, size: layout.sector_hashtable_size },
             digest_block_hashtable: TableOffset { offset: layout.block_hashtable_offset, size: layout.block_hashtable_size },
             rom_size_dsi: layout.rom_size_dsi,
-            banner_size: banner.full_data().len() as u32,
             ds_rom_region_end,
             dsi_rom_region_end,
-            sha1_hmac_arm9_with_secure_area,
             sha1_hmac_arm9,
-            sha1_hmac_arm7,
             sha1_hmac_digest: digest.master().hash,
             sha1_hmac_banner,
             sha1_hmac_arm9i,
@@ -1778,6 +1792,21 @@ impl<'a> Rom<'a> {
     pub fn header_padding(&self) -> Option<&HeaderPadding> {
         self.header_padding.as_ref()
     }
+
+    /// Returns a reference to the banner of this [`Rom`].
+    pub fn banner(&self) -> &Banner {
+        &self.banner
+    }
+
+    /// Returns the [`HmacSha1`] of this [`Rom`].
+    pub fn hmac_sha1(&self) -> Option<&HmacSha1> {
+        self.hmac_sha1.as_ref()
+    }
+
+    /// Sets the [`HmacSha1`] of this [`Rom`].
+    pub fn set_hmac_sha1(&mut self, hmac_sha1: Option<HmacSha1>) {
+        self.hmac_sha1 = hmac_sha1;
+    }
 }
 
 /// Build context, generated during [`Rom::build`] and later passed to [`Header::build`] to fill in the header.
@@ -1813,6 +1842,8 @@ pub struct BuildContext<'a> {
     pub rom_size: Option<u32>,
     /// Values computed while building the DSi area, absent for DS-only ROMs.
     pub dsi: Option<DsiBuildContext>,
+    /// Values computed for DSi titles with or without a DSi area.
+    pub dsi_header: Option<DsiHeaderBuildContext>,
 }
 
 /// Everything in the ROM header that describes the DSi area.
@@ -1840,18 +1871,12 @@ pub struct DsiBuildContext {
     pub digest_block_hashtable: TableOffset,
     /// Total ROM size including the DSi area.
     pub rom_size_dsi: u32,
-    /// Banner size.
-    pub banner_size: u32,
     /// DS ROM region end in multiples of 0x80000.
     pub ds_rom_region_end: u16,
     /// DSi ROM region end in multiples of 0x80000.
     pub dsi_rom_region_end: u16,
-    /// SHA1-HMAC of the ARM9 program including its encrypted secure area.
-    pub sha1_hmac_arm9_with_secure_area: [u8; 0x14],
     /// SHA1-HMAC of the ARM9 program excluding its secure area.
     pub sha1_hmac_arm9: [u8; 0x14],
-    /// SHA1-HMAC of the ARM7 program.
-    pub sha1_hmac_arm7: [u8; 0x14],
     /// SHA1-HMAC of the digest block hashtable.
     pub sha1_hmac_digest: [u8; 0x14],
     /// SHA1-HMAC of the banner.
@@ -1860,6 +1885,15 @@ pub struct DsiBuildContext {
     pub sha1_hmac_arm9i: [u8; 0x14],
     /// SHA1-HMAC of the decrypted ARM7i program.
     pub sha1_hmac_arm7i: [u8; 0x14],
+}
+
+/// Everything in the ROM header that is computed for a DSi title with or without a DSi area.
+#[derive(Default, Clone, Copy)]
+pub struct DsiHeaderBuildContext {
+    /// SHA1-HMAC of the ARM9 program including its encrypted secure area.
+    pub sha1_hmac_arm9_with_secure_area: [u8; 0x14],
+    /// SHA1-HMAC of the ARM7 program.
+    pub sha1_hmac_arm7: [u8; 0x14],
 }
 
 /// Options for [`Rom::load`].

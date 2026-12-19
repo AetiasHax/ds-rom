@@ -167,6 +167,11 @@ impl Banner {
 
         Ok(banner)
     }
+
+    /// Returns the version of this [`Banner`].
+    pub fn version(&self) -> BannerVersion {
+        self.version
+    }
 }
 
 /// Icon for the [`Banner`].

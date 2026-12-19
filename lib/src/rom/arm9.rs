@@ -62,7 +62,8 @@ const SECURE_AREA_UNENCRYPTED_THRESHOLD: usize = 256;
 
 const LZ77: Lz77 = Lz77 {};
 
-const COMPRESSION_START: usize = 0x4000;
+/// The size of the secure area.
+pub const SECURE_AREA_SIZE: usize = 0x4000;
 
 /// Errors related to [`Arm9`].
 #[derive(Debug, Snafu)]
@@ -397,13 +398,13 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
-        let mut secure_area = [0u8; 0x4000];
+        let mut secure_area = [0u8; SECURE_AREA_SIZE];
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        secure_area.clone_from_slice(&self.data[0..0x4000]);
+        secure_area.clone_from_slice(&self.data[0..SECURE_AREA_SIZE]);
 
         let blowfish = Blowfish::new(key, gamecode, BlowfishLevel::Level2);
         blowfish.decrypt(&mut secure_area[0..8])?;
@@ -417,7 +418,7 @@ impl<'a> Arm9<'a> {
 
         secure_area[0..8].copy_from_slice(&SECURE_AREA_ID);
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        self.data.to_mut()[0..0x4000].copy_from_slice(&secure_area);
+        self.data.to_mut()[0..SECURE_AREA_SIZE].copy_from_slice(&secure_area);
         Ok(())
     }
 
@@ -432,25 +433,25 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
         let secure_area = self.encrypted_secure_area(key, gamecode)?;
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        self.data.to_mut()[0..0x4000].copy_from_slice(&secure_area);
+        self.data.to_mut()[0..SECURE_AREA_SIZE].copy_from_slice(&secure_area);
         Ok(())
     }
 
     /// Returns an encrypted copy of the secure area.
-    pub fn encrypted_secure_area(&self, key: &BlowfishKey, gamecode: u32) -> Result<[u8; 0x4000], Arm9Error> {
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+    pub fn encrypted_secure_area(&self, key: &BlowfishKey, gamecode: u32) -> Result<[u8; SECURE_AREA_SIZE], Arm9Error> {
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
-        let mut secure_area = [0u8; 0x4000];
+        let mut secure_area = [0u8; SECURE_AREA_SIZE];
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        secure_area.copy_from_slice(&self.data[0..0x4000]);
+        secure_area.copy_from_slice(&self.data[0..SECURE_AREA_SIZE]);
         #[allow(clippy::indexing_slicing)] // data.len() is checked
         if self.data[0..8] != SECURE_AREA_ID {
             return Ok(secure_area);
@@ -592,7 +593,7 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        let data: Cow<[u8]> = LZ77.compress(&self.data, COMPRESSION_START)?.into_vec().into();
+        let data: Cow<[u8]> = LZ77.compress(&self.data, SECURE_AREA_SIZE)?.into_vec().into();
         let length = data.len();
         let compressed_code_end =
             self.base_address().checked_add(length as u32).ok_or_else(|| OverflowError::new("compressed code end address"))?;

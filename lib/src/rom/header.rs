@@ -457,15 +457,18 @@ impl Header {
                 header.digest_sector_hashtable = context.digest_sector_hashtable;
                 header.digest_block_hashtable = context.digest_block_hashtable;
                 header.rom_size_dsi = context.rom_size_dsi;
-                header.banner_size = context.banner_size;
 
                 header.sha1_hmac_banner = context.sha1_hmac_banner;
-                header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
                 header.sha1_hmac_arm9 = context.sha1_hmac_arm9;
-                header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
                 header.sha1_hmac_digest = context.sha1_hmac_digest;
                 header.sha1_hmac_arm9i = context.sha1_hmac_arm9i;
                 header.sha1_hmac_arm7i = context.sha1_hmac_arm7i;
+            }
+
+            if let Some(context) = &context.dsi_header {
+                header.banner_size = rom.banner().version().banner_size() as u32;
+                header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
+                header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
             }
         }
 

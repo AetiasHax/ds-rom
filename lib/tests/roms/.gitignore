@@ -3,3 +3,4 @@
 *.app
 */
 arm7_bios.bin
+hmac_sha1_key.bin
