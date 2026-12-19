@@ -38,10 +38,8 @@ pub struct RomConfig {
     /// Path to banner YAML, deserializes into [`Banner`](crate::rom::Banner).
     pub banner: PathBuf,
 
-    /// Path to asset files directory
-    pub files_dir: PathBuf,
-    /// Path to path order file
-    pub path_order: PathBuf,
+    /// Path to asset files and path order file
+    pub files: Option<FilesConfig>,
 
     /// Path to HMAC SHA1 key file for ARM9
     pub arm9_hmac_sha1_key: Option<PathBuf>,
@@ -58,6 +56,15 @@ pub struct RomConfig {
 
     /// Padding values for aligning ROM sections
     pub padding: RomConfigPaddingValues,
+}
+
+/// Path to asset files and path order file
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FilesConfig {
+    /// Path to asset files directory
+    pub files_dir: PathBuf,
+    /// Path to path order file
+    pub path_order: PathBuf,
 }
 
 /// Paths and layout for the DSi area of a DSi-enhanced or DSi-exclusive ROM.

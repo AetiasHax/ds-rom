@@ -807,6 +807,11 @@ impl<'a> FileSystem<'a> {
 
         Ok(paths.into_iter().map(|p| p.path_name).collect())
     }
+
+    /// Returns `true` if the file system contains any type of file besides overlays.
+    pub fn contains_assets(&self) -> bool {
+        self.files.len() > self.num_overlays
+    }
 }
 
 impl File<'_> {

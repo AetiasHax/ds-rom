@@ -33,7 +33,7 @@ use crate::{
         Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DsProgram, DsiAutoload, DsiAutoloadError,
         DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError, DsiProgramError,
         DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
-        HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
+        FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
         raw::{
             AutoloadKind, DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError,
             RawMultibootSignatureError, RawOverlayError,
@@ -698,11 +698,13 @@ impl<'a> Rom<'a> {
         // --------------------- Load files ---------------------
         #[allow(clippy::arithmetic_side_effects)] // overlay count is far from usize::MAX
         let num_overlays = arm9_overlays.overlays().len() + arm7_overlays.overlays().len();
-        let (files, path_order) = if options.load_files {
+        let (files, path_order) = if options.load_files
+            && let Some(files_config) = &config.files
+        {
             log::info!("Loading ROM assets");
-            let files = FileSystem::load(path.join(&config.files_dir), num_overlays)?;
+            let files = FileSystem::load(path.join(&files_config.files_dir), num_overlays)?;
             let path_order =
-                read_to_string(path.join(&config.path_order))?.trim().lines().map(|l| l.to_string()).collect::<Vec<_>>();
+                read_to_string(path.join(&files_config.path_order))?.trim().lines().map(|l| l.to_string()).collect::<Vec<_>>();
             (files, path_order)
         } else {
             (FileSystem::new(num_overlays), vec![])
@@ -1037,20 +1039,20 @@ impl<'a> Rom<'a> {
         }
 
         // --------------------- Save files ---------------------
-        {
+        if let Some(files_config) = &self.config.files {
             log::info!("Saving ROM assets");
-            let files_path = path.join(&self.config.files_dir);
+            let files_path = path.join(&files_config.files_dir);
             self.files.traverse_files(["/"], |file, path| -> Result<(), RomSaveError> {
                 let path = files_path.join(path);
                 create_dir_all(&path)?;
                 create_file(path.join(file.name()))?.write_all(file.contents())?;
                 Ok(())
             })?;
-        }
-        let mut path_order_file = create_file_and_dirs(path.join(&self.config.path_order))?;
-        for path in &self.path_order {
-            path_order_file.write_all(path.as_bytes())?;
-            path_order_file.write_all("\n".as_bytes())?;
+            let mut path_order_file = create_file_and_dirs(path.join(&files_config.path_order))?;
+            for path in &self.path_order {
+                path_order_file.write_all(path.as_bytes())?;
+                path_order_file.write_all("\n".as_bytes())?;
+            }
         }
 
         // --------------------- Save DSi region padding ---------------------
@@ -1216,8 +1218,9 @@ impl<'a> Rom<'a> {
                 Some("arm7_overlays/overlays.yaml".into())
             },
             banner: "banner/banner.yaml".into(),
-            files_dir: "files/".into(),
-            path_order: "path_order.txt".into(),
+            files: file_root
+                .contains_assets()
+                .then(|| FilesConfig { files_dir: "files/".into(), path_order: "path_order.txt".into() }),
             multiboot_signature: if multiboot_signature.is_none() {
                 None
             } else {
