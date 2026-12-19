@@ -34,7 +34,10 @@ impl RomsTest {
                     Err(e) => return Some(Err(anyhow!(e))),
                 };
                 let path = entry.path();
-                if path.extension() != Some(OsStr::new("nds")) {
+                if path.extension() != Some(OsStr::new("nds"))
+                    && path.extension() != Some(OsStr::new("dsi"))
+                    && path.extension() != Some(OsStr::new("app"))
+                {
                     None
                 } else {
                     Some(Ok(path))
