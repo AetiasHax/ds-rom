@@ -1931,16 +1931,25 @@ fn encrypt_dsi_program<P: DsProgram>(
 
 /// Returns the number of FAT entries needed to cover every file ID in the file system and every overlay's file ID, given
 /// the max file ID of the file system and the `(overlay ID, file ID)` pair of each overlay.
-fn fat_entry_count(max_file_id: u16, overlay_file_ids: impl IntoIterator<Item = (u16, u32)>) -> Result<usize, RomBuildError> {
+fn fat_entry_count(
+    max_file_id: Option<u16>,
+    overlay_file_ids: impl IntoIterator<Item = (u16, u32)>,
+) -> Result<usize, RomBuildError> {
     let mut max_file_id = max_file_id;
     for (overlay_id, file_id) in overlay_file_ids {
         let file_id = u16::try_from(file_id)
             .ok()
             .filter(|&id| FileSystem::is_file(id))
             .ok_or_else(|| InvalidOverlayFileIdSnafu { overlay_id, file_id }.build())?;
-        max_file_id = max_file_id.max(file_id);
+        if Some(file_id) > max_file_id {
+            max_file_id = Some(file_id);
+        }
     }
-    Ok(usize::from(max_file_id) + 1)
+    if let Some(max_file_id) = max_file_id {
+        Ok(usize::from(max_file_id) + 1)
+    } else {
+        Ok(0)
+    }
 }
 
 /// Returns the size of a ROM after padding it to a power of two, which is at least 128 kB.
@@ -1960,23 +1969,23 @@ mod tests {
 
     #[test]
     fn fat_entry_count_values() {
-        assert_eq!(fat_entry_count(0, []).unwrap(), 1);
-        assert_eq!(fat_entry_count(5, []).unwrap(), 6);
-        assert_eq!(fat_entry_count(5, [(0, 0), (1, 1)]).unwrap(), 6);
+        assert_eq!(fat_entry_count(Some(0), []).unwrap(), 1);
+        assert_eq!(fat_entry_count(Some(5), []).unwrap(), 6);
+        assert_eq!(fat_entry_count(Some(5), [(0, 0), (1, 1)]).unwrap(), 6);
         // Overlays without regular files
-        assert_eq!(fat_entry_count(0, [(0, 0), (1, 1), (2, 2)]).unwrap(), 3);
+        assert_eq!(fat_entry_count(Some(0), [(0, 0), (1, 1), (2, 2)]).unwrap(), 3);
         // Overlay file ID above the file system's max file ID
-        assert_eq!(fat_entry_count(5, [(0, 9)]).unwrap(), 10);
-        assert_eq!(fat_entry_count(0, [(0, 0xefff)]).unwrap(), 0xf000);
+        assert_eq!(fat_entry_count(Some(5), [(0, 9)]).unwrap(), 10);
+        assert_eq!(fat_entry_count(Some(0), [(0, 0xefff)]).unwrap(), 0xf000);
     }
 
     #[test]
     fn fat_entry_count_invalid_file_id_is_error() {
-        let result = fat_entry_count(0, [(0, 0), (1, 0xf000)]);
+        let result = fat_entry_count(Some(0), [(0, 0), (1, 0xf000)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 1, file_id: 0xf000, .. })));
-        let result = fat_entry_count(0, [(3, 0x10000)]);
+        let result = fat_entry_count(Some(0), [(3, 0x10000)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 3, file_id: 0x10000, .. })));
-        let result = fat_entry_count(0, [(4, u32::MAX)]);
+        let result = fat_entry_count(Some(0), [(4, u32::MAX)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 4, file_id: u32::MAX, .. })));
     }
 

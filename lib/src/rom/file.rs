@@ -700,14 +700,14 @@ impl<'a> FileSystem<'a> {
         Ok(())
     }
 
-    fn max_file_id_in(&self, parent_id: u16) -> u16 {
-        let mut max_id = 0;
+    fn max_file_id_in(&self, parent_id: u16) -> Option<u16> {
+        let mut max_id = None;
         if let Some(parent) = self.dir(parent_id) {
             for child in &parent.children {
                 let id = if Self::is_dir(*child) {
                     self.max_file_id_in(*child)
                 } else {
-                    *child
+                    Some(*child)
                 };
                 if id > max_id {
                     max_id = id;
@@ -717,8 +717,8 @@ impl<'a> FileSystem<'a> {
         max_id
     }
 
-    /// Returns the max file ID of this [`FileSystem`].
-    pub fn max_file_id(&self) -> u16 {
+    /// Returns the max file ID of this [`FileSystem`], or `None` if no files exist.
+    pub fn max_file_id(&self) -> Option<u16> {
         self.max_file_id_in(ROOT_DIR_ID)
     }
 
@@ -1038,7 +1038,7 @@ mod tests {
         make_nested_dirs(&dir.0, MAX_DIR_DEPTH);
         let path = dir.0.clone();
         let files = with_small_stack(move || FileSystem::load(path, 0).unwrap());
-        assert_eq!(files.max_file_id(), 0);
+        assert_eq!(files.max_file_id(), Some(0));
     }
 
     #[test]
