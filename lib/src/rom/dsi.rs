@@ -337,6 +337,13 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
         Ok(())
     }
 
+    pub(crate) fn decompress_direct(&mut self, ds_program: &P) -> Result<(), DsiProgramCompressError> {
+        if self.is_compressed(ds_program)? {
+            self.data = LZ77.decompress(&self.data)?.decompressed.into();
+        }
+        Ok(())
+    }
+
     /// Compresses this DSi program. Does nothing if already compressed.
     ///
     /// # Errors
@@ -391,6 +398,13 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
         if build_info.is_compressed() {
             dsi_program_autoload_error::CompressedSnafu {}.fail()?;
         }
+        self.autoload_infos_direct(build_info)
+    }
+
+    pub(crate) fn autoload_infos_direct(
+        &self,
+        build_info: &DsiBuildInfo,
+    ) -> Result<Vec<DsiAutoloadInfo<P>>, DsiProgramAutoloadError> {
         Ok(self
             .get_autoload_info_entries(build_info)?
             .iter()
@@ -406,10 +420,14 @@ impl<'a, P: DsProgram> DsiProgram<'a, P> {
     /// is compressed.
     pub fn autoloads(&self, ds_program: &'a P) -> Result<Box<[DsiAutoload<'_, P>]>, DsiProgramAutoloadError> {
         let build_info = self.build_info(ds_program)?;
-        if build_info.is_compressed() {
-            dsi_program_autoload_error::CompressedSnafu {}.fail()?;
-        }
-        let autoload_infos = self.autoload_infos(ds_program)?;
+        self.autoloads_direct(build_info)
+    }
+
+    pub(crate) fn autoloads_direct(
+        &self,
+        build_info: &DsiBuildInfo,
+    ) -> Result<Box<[DsiAutoload<'_, P>]>, DsiProgramAutoloadError> {
+        let autoload_infos = self.autoload_infos_direct(build_info)?;
 
         let mut autoloads = vec![];
         let mut load_offset = build_info

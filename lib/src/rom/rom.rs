@@ -35,8 +35,8 @@ use crate::{
         DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
         FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload, SECURE_AREA_SIZE,
         raw::{
-            AutoloadKind, DSI_REGION_UNIT, FileAlloc, HeaderVersion, MultibootSignature, RawArm7Error, RawDsiProgramError,
-            RawMultibootSignatureError, RawOverlayError,
+            Arm7iAutoloadKind, Arm9iAutoloadKind, AutoloadKind, DSI_REGION_UNIT, FileAlloc, HeaderVersion, MultibootSignature,
+            RawArm7Error, RawDsiProgramError, RawMultibootSignatureError, RawOverlayError,
         },
     },
     writer::{ByteWriter, ByteWriterError, align_up},
@@ -212,6 +212,24 @@ pub enum RomExtractError {
     FileSystemPathOrder {
         /// Source error.
         source: FileSystemPathOrderError,
+    },
+    /// See [`DsiProgramCompressError`].
+    #[snafu(transparent)]
+    DsiProgramCompress {
+        /// Source error.
+        source: DsiProgramCompressError,
+    },
+    /// See [`DsiBuildInfoError`].
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// See [`DsiProgramAutoloadError`].
+    #[snafu(transparent)]
+    DsiProgramAutoload {
+        /// Source error.
+        source: DsiProgramAutoloadError,
     },
 }
 
@@ -431,6 +449,22 @@ pub enum RomSaveError {
     AutoloadNotFound {
         /// The index of the autoload that was missing.
         kind: AutoloadKind,
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// Occurs when an ARM9i autoload was not found in the config.
+    #[snafu(display("ARM9i autoload {kind} not found in config:\n{backtrace}"))]
+    Arm9iAutoloadNotFound {
+        /// The index of the autoload that was missing.
+        kind: Arm9iAutoloadKind,
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// Occurs when an ARM7i autoload was not found in the config.
+    #[snafu(display("ARM7i autoload {kind} not found in config:\n{backtrace}"))]
+    Arm7iAutoloadNotFound {
+        /// The index of the autoload that was missing.
+        kind: Arm7iAutoloadKind,
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
     },
@@ -721,9 +755,11 @@ impl<'a> Rom<'a> {
             // --------------------- Load ARM9i autoloads ---------------------
             let mut arm9i_autoloads = vec![];
 
-            let arm9i_main = read_file(path.join(&dsi_config.arm9i_main.bin))?;
-            let arm9i_main_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_main.config))?)?;
-            arm9i_autoloads.push(DsiAutoload::new(arm9i_main, arm9i_main_info)?);
+            if let Some(arm9i_main_config) = &dsi_config.arm9i_main {
+                let arm9i_main = read_file(path.join(&arm9i_main_config.bin))?;
+                let arm9i_main_info = serde_saphyr::from_reader(open_file(path.join(&arm9i_main_config.config))?)?;
+                arm9i_autoloads.push(DsiAutoload::new(arm9i_main, arm9i_main_info)?);
+            }
 
             arm9i_autoloads.sort_by_key(|autoload| autoload.kind());
 
@@ -746,13 +782,17 @@ impl<'a> Rom<'a> {
             // --------------------- Load ARM7i autoloads ---------------------
             let mut arm7i_autoloads = vec![];
 
-            let arm7i_main = read_file(path.join(&dsi_config.arm7i_main.bin))?;
-            let arm7i_main_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_main.config))?)?;
-            arm7i_autoloads.push(DsiAutoload::new(arm7i_main, arm7i_main_info)?);
+            if let Some(arm7i_main_config) = &dsi_config.arm7i_main {
+                let arm7i_main = read_file(path.join(&arm7i_main_config.bin))?;
+                let arm7i_main_info = serde_saphyr::from_reader(open_file(path.join(&arm7i_main_config.config))?)?;
+                arm7i_autoloads.push(DsiAutoload::new(arm7i_main, arm7i_main_info)?);
+            }
 
-            let arm7i_swram = read_file(path.join(&dsi_config.arm7i_swram.bin))?;
-            let arm7i_swram_info = serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_swram.config))?)?;
-            arm7i_autoloads.push(DsiAutoload::new(arm7i_swram, arm7i_swram_info)?);
+            if let Some(arm7i_swram_config) = &dsi_config.arm7i_swram {
+                let arm7i_swram = read_file(path.join(&arm7i_swram_config.bin))?;
+                let arm7i_swram_info = serde_saphyr::from_reader(open_file(path.join(&arm7i_swram_config.config))?)?;
+                arm7i_autoloads.push(DsiAutoload::new(arm7i_swram, arm7i_swram_info)?);
+            }
 
             arm7i_autoloads.sort_by_key(|autoload| autoload.kind());
 
@@ -919,8 +959,15 @@ impl<'a> Rom<'a> {
 
             // --------------------- Save ARM9i autoloads ---------------------
             for autoload in plain_arm9i.autoloads(&plain_arm9)? {
-                let (bin_path, config_path) = match autoload.kind() {
-                    raw::Arm9iAutoloadKind::Main => (path.join(&config.arm9i_main.bin), path.join(&config.arm9i_main.config)),
+                let kind = autoload.kind();
+                let (bin_path, config_path) = match kind {
+                    raw::Arm9iAutoloadKind::Main => {
+                        if let Some(arm9i_main) = &config.arm9i_main {
+                            (path.join(&arm9i_main.bin), path.join(&arm9i_main.config))
+                        } else {
+                            return Arm9iAutoloadNotFoundSnafu { kind }.fail();
+                        }
+                    }
                 };
                 create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
                 serde_saphyr::to_io_writer(&mut create_file_and_dirs(config_path)?, autoload.info())?;
@@ -1022,10 +1069,21 @@ impl<'a> Rom<'a> {
 
             // --------------------- Save ARM7i autoloads ---------------------
             for autoload in plain_arm7i.autoloads(&plain_arm7)? {
-                let (bin_path, config_path) = match autoload.kind() {
-                    raw::Arm7iAutoloadKind::Main => (path.join(&config.arm7i_main.bin), path.join(&config.arm7i_main.config)),
+                let kind = autoload.kind();
+                let (bin_path, config_path) = match kind {
+                    raw::Arm7iAutoloadKind::Main => {
+                        if let Some(arm7i_main) = &config.arm7i_main {
+                            (path.join(&arm7i_main.bin), path.join(&arm7i_main.config))
+                        } else {
+                            return Arm7iAutoloadNotFoundSnafu { kind }.fail();
+                        }
+                    }
                     raw::Arm7iAutoloadKind::Swram => {
-                        (path.join(&config.arm7i_swram.bin), path.join(&config.arm7i_swram.config))
+                        if let Some(arm7i_swram) = &config.arm7i_swram {
+                            (path.join(&arm7i_swram.bin), path.join(&arm7i_swram.config))
+                        } else {
+                            return Arm7iAutoloadNotFoundSnafu { kind }.fail();
+                        }
                     }
                 };
                 create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
@@ -1273,17 +1331,35 @@ impl<'a> Rom<'a> {
         arm9i.apply_modcrypt(header);
         arm7i.apply_modcrypt(header);
 
+        let arm9 = rom.arm9()?;
+        let mut decompressed_arm9i = arm9i.clone();
+        decompressed_arm9i.decompress_direct(&arm9)?;
+        let arm9i_build_info = decompressed_arm9i.build_info(&arm9)?;
+        let arm9i_autoloads = decompressed_arm9i.autoloads_direct(arm9i_build_info)?;
+        let arm9i_main_exists = arm9i_autoloads.iter().any(|autoload| autoload.kind() == Arm9iAutoloadKind::Main);
+
+        let arm7 = rom.arm7()?;
+        let mut decompressed_arm7i = arm7i.clone();
+        decompressed_arm7i.decompress_direct(&arm7)?;
+        let arm7i_build_info = decompressed_arm7i.build_info(&arm7)?;
+        let arm7i_autoloads = decompressed_arm7i.autoloads_direct(arm7i_build_info)?;
+        let arm7i_swram_exists = arm7i_autoloads.iter().any(|autoload| autoload.kind() == Arm7iAutoloadKind::Swram);
+        let arm7i_main_exists = arm7i_autoloads.iter().any(|autoload| autoload.kind() == Arm7iAutoloadKind::Main);
+
         // Everything between the end of the DS region and the ARM9i program is dummy data
         let region_padding = rom.region_padding()?.to_vec().into_boxed_slice();
 
         let config = RomConfigDsi {
             arm9i_bin: "dsi/arm9i.bin".into(),
             arm9i_config: "dsi/arm9i.yaml".into(),
-            arm9i_main: RomConfigDsiAutoload { bin: "dsi/arm9i_main.bin".into(), config: "dsi/arm9i_main.yaml".into() },
+            arm9i_main: arm9i_main_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm9i_main.bin".into(), config: "dsi/arm9i_main.yaml".into() }),
             arm7i_bin: "dsi/arm7i.bin".into(),
             arm7i_config: "dsi/arm7i.yaml".into(),
-            arm7i_main: RomConfigDsiAutoload { bin: "dsi/arm7i_main.bin".into(), config: "dsi/arm7i_main.yaml".into() },
-            arm7i_swram: RomConfigDsiAutoload { bin: "dsi/arm7i_swram.bin".into(), config: "dsi/arm7i_swram.yaml".into() },
+            arm7i_main: arm7i_main_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_main.bin".into(), config: "dsi/arm7i_main.yaml".into() }),
+            arm7i_swram: arm7i_swram_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_swram.bin".into(), config: "dsi/arm7i_swram.yaml".into() }),
             region_padding: "dsi/region_padding.bin".into(),
             alignment: rom.dsi_alignments()?,
             padding: rom.dsi_padding_values()?,

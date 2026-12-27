@@ -9,7 +9,7 @@ use crate::{
 };
 
 /// ARM9i autoload kind.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arm9iAutoloadKind {
     /// This autoload lives in main RAM.
     Main,
@@ -31,7 +31,7 @@ impl Ord for Arm9iAutoloadKind {
 }
 
 /// ARM7i autoload kind.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Arm7iAutoloadKind {
     /// This autoload lives in shared WRAM.
     Swram,
@@ -79,7 +79,7 @@ impl DsiAutoloadKind for Arm9iAutoloadKind {
 impl DsiAutoloadKind for Arm7iAutoloadKind {
     fn from_address(address: u32) -> Option<Self> {
         match address {
-            0x3000000..0x30c8000 => Some(Arm7iAutoloadKind::Swram),
+            0x3000000..0x3800000 => Some(Arm7iAutoloadKind::Swram),
             0x2000000..0x3000000 => Some(Arm7iAutoloadKind::Main),
             _ => None,
         }

@@ -78,7 +78,7 @@ pub struct RomConfigDsi {
     pub arm9i_config: PathBuf,
 
     /// Path to ARM9i's main autoload files
-    pub arm9i_main: RomConfigDsiAutoload,
+    pub arm9i_main: Option<RomConfigDsiAutoload>,
 
     /// Path to ARM7i binary.
     pub arm7i_bin: PathBuf,
@@ -86,9 +86,9 @@ pub struct RomConfigDsi {
     pub arm7i_config: PathBuf,
 
     /// Path to ARM7i's main autoload files
-    pub arm7i_main: RomConfigDsiAutoload,
+    pub arm7i_main: Option<RomConfigDsiAutoload>,
     /// Path to ARM7i's SWRAM autoload files
-    pub arm7i_swram: RomConfigDsiAutoload,
+    pub arm7i_swram: Option<RomConfigDsiAutoload>,
 
     /// Path to the filler between the end of the DS area and the ARM9i program. ROM mastering leaves data here that cannot
     /// be derived from anything else in the ROM, so it is preserved verbatim. Its length also sets the ARM9i offset within
