@@ -1452,18 +1452,25 @@ impl<'a> Rom<'a> {
 
             // The ARM9 hashes cover the secure area encrypted, which is not how every dump stores it.
             let gamecode = self.header.original.gamecode;
-            let encrypted_secure_area = self.arm9.encrypted_secure_area(key, gamecode.to_le_u32())?;
-            let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
-            #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-            arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
-
-            let sha1_hmac_arm9_with_secure_area = hmac_sha1.compute(&arm9_with_secure_area);
+            let encrypted_secure_area = match self.arm9.encrypted_secure_area(key, gamecode.to_le_u32()) {
+                Ok(secure_area) => Some(secure_area),
+                Err(Arm9Error::DataTooSmall { .. }) => None,
+                Err(e) => Err(e)?,
+            };
+            let sha1_hmac_arm9_with_secure_area = if let Some(encrypted_secure_area) = encrypted_secure_area {
+                let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
+                #[allow(clippy::indexing_slicing)] // secure area is present
+                arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
+                hmac_sha1.compute(&arm9_with_secure_area)
+            } else {
+                hmac_sha1.compute(self.arm9.full_data())
+            };
             let sha1_hmac_arm7 = hmac_sha1.compute(self.arm7.full_data());
             context.dsi_header = Some(DsiHeaderBuildContext { sha1_hmac_arm9_with_secure_area, sha1_hmac_arm7 });
 
             // --------------------- Write DSi area ---------------------
             writer.set_position(ntr_region_end)?;
-            context.dsi = self.build_dsi_area(&mut writer, &mut context, &banner, arm9_offset, &encrypted_secure_area)?;
+            context.dsi = self.build_dsi_area(&mut writer, &mut context, &banner, arm9_offset, encrypted_secure_area)?;
         }
 
         // --------------------- Write padding ---------------------
@@ -1483,7 +1490,7 @@ impl<'a> Rom<'a> {
         context: &mut BuildContext,
         banner: &raw::Banner<'_>,
         arm9_offset: u32,
-        encrypted_secure_area: &[u8],
+        encrypted_secure_area: Option<[u8; 0x4000]>,
     ) -> Result<Option<DsiBuildContext>, RomBuildError> {
         let (dsi, config, header_ds_post_dsi, header_dsi) =
             match (&self.dsi, &self.config.dsi, &self.header.ds_post_dsi, &self.header.dsi) {
@@ -1604,7 +1611,9 @@ impl<'a> Rom<'a> {
         // Swap the encrypted secure area in, hash the ROM as the DSi expects to see it, then put the ROM back.
         #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // secure area is always written at this point
         let original_secure_area = writer.data()[arm9_offset as usize..arm9_offset as usize + SECURE_AREA_SIZE].to_vec();
-        writer.copy_to(encrypted_secure_area, arm9_offset)?;
+        if let Some(encrypted_secure_area) = encrypted_secure_area {
+            writer.copy_to(&encrypted_secure_area, arm9_offset)?;
+        }
         let digest = Digest::compute(
             hmac_sha1,
             &params,
@@ -1612,7 +1621,9 @@ impl<'a> Rom<'a> {
             ntr_region_start..sector_hashtable_offset,
             layout.arm9i_offset..layout.rom_size_dsi,
         )?;
-        writer.copy_to(&original_secure_area, arm9_offset)?;
+        if encrypted_secure_area.is_some() {
+            writer.copy_to(&original_secure_area, arm9_offset)?;
+        }
 
         // --------------------- Modcrypt ---------------------
         let mut modcrypt_area_1 = TableOffset::default();

@@ -470,8 +470,12 @@ impl<'a> Arm9<'a> {
 
     /// Returns a CRC checksum of the encrypted secure area.
     pub fn secure_area_crc(&self, key: &BlowfishKey, gamecode: u32) -> Result<u16, Arm9Error> {
-        let secure_area = self.encrypted_secure_area(key, gamecode)?;
-        Ok(CRC_16_MODBUS.checksum(&secure_area))
+        let crc = match self.encrypted_secure_area(key, gamecode) {
+            Ok(secure_area) => CRC_16_MODBUS.checksum(&secure_area),
+            Err(Arm9Error::DataTooSmall { .. }) => CRC_16_MODBUS.checksum(self.code()?),
+            Err(e) => Err(e)?,
+        };
+        Ok(crc)
     }
 
     /// Returns a reference to the build info.
