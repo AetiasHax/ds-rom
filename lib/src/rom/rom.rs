@@ -1474,7 +1474,9 @@ impl<'a> Rom<'a> {
         }
 
         // --------------------- Write padding ---------------------
-        writer.align(self.config.padding.rom, padded_rom_size(writer.position())?)?;
+        if let Some(padding) = self.config.padding.rom {
+            writer.align(padding, padded_rom_size(writer.position())?)?;
+        }
 
         // --------------------- Update header ---------------------
         writer.set_position(header_offset)?;

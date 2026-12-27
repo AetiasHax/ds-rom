@@ -483,7 +483,7 @@ impl<'a> Rom<'a> {
             fat: self.get_padding_value(header.file_allocs.offset, "FAT")?,
             banner: self.get_padding_value(header.banner_offset, "banner")?,
             file_image: self.file_image_padding_value()?,
-            rom: *self.data.last().unwrap_or(&DEFAULT_PADDING_VALUE),
+            rom: self.data.len().is_power_of_two().then(|| *self.data.last().unwrap_or(&DEFAULT_PADDING_VALUE)),
         })
     }
 

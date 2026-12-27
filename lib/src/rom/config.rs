@@ -209,5 +209,5 @@ pub struct RomConfigPaddingValues {
     /// Before files in the file image block.
     pub file_image: u8,
     /// Aligning the ROM size to a power of two.
-    pub rom: u8,
+    pub rom: Option<u8>,
 }
