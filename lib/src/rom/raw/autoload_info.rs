@@ -54,6 +54,9 @@ pub struct AutoloadInfoEntry {
 /// Autoload kind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub enum AutoloadKind {
+    /// Main module, used by apps like PictoChat and Download Play in which its main code goes to this autoload module
+    /// rather than the ARM9 program directly.
+    Main,
     /// Instruction TCM (Tightly Coupled Memory). Mainly used to make functions have fast and predictable load times.
     Itcm,
     /// Data TCM (Tightly Coupled Memory). Mainly used to make data have fast and predictable access times.
@@ -73,6 +76,8 @@ impl Ord for AutoloadKind {
         // ITCM < DTCM < Unknown
         match (self, other) {
             (_, _) if self == other => Ordering::Equal,
+            (AutoloadKind::Main, _) => Ordering::Less,
+            (_, AutoloadKind::Main) => Ordering::Greater,
             (AutoloadKind::Itcm, _) => Ordering::Less,
             (_, AutoloadKind::Itcm) => Ordering::Greater,
             (AutoloadKind::Dtcm, _) => Ordering::Less,
@@ -208,6 +213,7 @@ impl AutoloadInfo {
     /// Creates a new [`AutoloadInfo`] from an [`AutoloadInfoEntry`].
     pub fn new(list_entry: AutoloadInfoEntry, index: u32) -> Self {
         let kind = match list_entry.base_address {
+            0x2320000 => AutoloadKind::Main,
             0x1ff8000 => AutoloadKind::Itcm,
             0x27e0000 | 0x27c0000 | 0x23c0000 | 0x2fe0000 => AutoloadKind::Dtcm,
             _ => AutoloadKind::Unknown(index),
@@ -277,6 +283,7 @@ impl Display for DisplayAutoloadInfo<'_> {
 impl Display for AutoloadKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AutoloadKind::Main => write!(f, "Main"),
             AutoloadKind::Itcm => write!(f, "ITCM"),
             AutoloadKind::Dtcm => write!(f, "DTCM"),
             AutoloadKind::Unknown(index) => write!(f, "Unknown({index})"),

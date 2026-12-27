@@ -22,6 +22,8 @@ pub struct RomConfig {
     /// Path to ARM7 YAML, deserializes into [`Arm7Offsets`](crate::rom::Arm7Offsets).
     pub arm7_config: PathBuf,
 
+    /// Path to Main autoload files
+    pub main_autoload: Option<RomConfigAutoload>,
     /// Path to ITCM files
     pub itcm: Option<RomConfigAutoload>,
     /// Path to DTCM files

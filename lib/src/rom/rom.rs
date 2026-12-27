@@ -607,6 +607,13 @@ impl<'a> Rom<'a> {
         // --------------------- Load autoloads ---------------------
         let mut autoloads = vec![];
 
+        if let Some(main_autoload_config) = &config.main_autoload {
+            let main_autoload = read_file(path.join(&main_autoload_config.bin))?;
+            let main_autoload_info = serde_saphyr::from_reader(open_file(path.join(&main_autoload_config.config))?)?;
+            let main_autoload = Autoload::new(main_autoload, main_autoload_info)?;
+            autoloads.push(main_autoload);
+        }
+
         if let Some(itcm_config) = &config.itcm {
             let itcm = read_file(path.join(&itcm_config.bin))?;
             let itcm_info = serde_saphyr::from_reader(open_file(path.join(&itcm_config.config))?)?;
@@ -960,6 +967,13 @@ impl<'a> Rom<'a> {
         for autoload in plain_arm9.autoloads()?.iter() {
             let kind = autoload.kind();
             let (bin_path, config_path) = match kind {
+                raw::AutoloadKind::Main => {
+                    if let Some(main) = &self.config.main_autoload {
+                        (path.join(&main.bin), path.join(&main.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
                 raw::AutoloadKind::Itcm => {
                     if let Some(itcm) = &self.config.itcm {
                         (path.join(&itcm.bin), path.join(&itcm.config))
@@ -1141,6 +1155,7 @@ impl<'a> Rom<'a> {
         let arm7_overlays = OverlayTable::parse_arm7(arm7_overlays, rom)?;
 
         let autoloads = decompressed_arm9.autoloads()?;
+        let main_autoload_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Main);
         let itcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Itcm);
         let dtcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Dtcm);
         let unknown_autoloads = autoloads
@@ -1204,9 +1219,11 @@ impl<'a> Rom<'a> {
             arm9_config: "arm9/arm9.yaml".into(),
             arm7_bin: "arm7/arm7.bin".into(),
             arm7_config: "arm7/arm7.yaml".into(),
+            main_autoload: main_autoload_exists
+                .then(|| RomConfigAutoload { bin: "arm9/main_autoload.bin".into(), config: "arm9/main_autoload.yaml".into() }),
             itcm: itcm_exists.then(|| RomConfigAutoload { bin: "arm9/itcm.bin".into(), config: "arm9/itcm.yaml".into() }),
-            unknown_autoloads,
             dtcm: dtcm_exists.then(|| RomConfigAutoload { bin: "arm9/dtcm.bin".into(), config: "arm9/dtcm.yaml".into() }),
+            unknown_autoloads,
             arm9_overlays: if arm9_overlays.is_empty() {
                 None
             } else {
