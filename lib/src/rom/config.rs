@@ -93,7 +93,7 @@ pub struct RomConfigDsi {
     /// Path to the filler between the end of the DS area and the ARM9i program. ROM mastering leaves data here that cannot
     /// be derived from anything else in the ROM, so it is preserved verbatim. Its length also sets the ARM9i offset within
     /// the DSi area. Not covered by any digest or SHA1-HMAC.
-    pub region_padding: PathBuf,
+    pub region_padding: Option<PathBuf>,
 
     /// Alignment of DSi area sections.
     pub alignment: RomConfigDsiAlignment,

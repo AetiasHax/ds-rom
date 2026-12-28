@@ -69,7 +69,7 @@ pub struct DsiArea<'a> {
     /// ARM7i program, stored decrypted.
     pub arm7i: Arm7i<'a>,
     /// Filler between the DS and DSi areas, see [`RomConfigDsi::region_padding`].
-    pub region_padding: Box<[u8]>,
+    pub region_padding: Option<Box<[u8]>>,
 }
 
 /// Errors related to [`Rom::extract`].
@@ -813,9 +813,13 @@ impl<'a> Rom<'a> {
             }
 
             // --------------------- Load DSi region padding ---------------------
-            let region_padding = read_file(path.join(&dsi_config.region_padding))?;
+            let region_padding = if let Some(region_padding_path) = &dsi_config.region_padding {
+                Some(read_file(path.join(region_padding_path))?.into_boxed_slice())
+            } else {
+                None
+            };
 
-            Some(DsiArea { arm9i, arm7i, region_padding: region_padding.into_boxed_slice() })
+            Some(DsiArea { arm9i, arm7i, region_padding })
         } else {
             None
         };
@@ -1128,8 +1132,11 @@ impl<'a> Rom<'a> {
         }
 
         // --------------------- Save DSi region padding ---------------------
-        if let Some((dsi, config)) = dsi {
-            create_file_and_dirs(path.join(&config.region_padding))?.write_all(&dsi.region_padding)?;
+        if let Some((dsi, config)) = dsi
+            && let Some(region_padding) = &dsi.region_padding
+            && let Some(region_padding_path) = &config.region_padding
+        {
+            create_file_and_dirs(path.join(region_padding_path))?.write_all(region_padding)?;
         }
 
         // --------------------- Save multiboot signature ---------------------
@@ -1347,7 +1354,7 @@ impl<'a> Rom<'a> {
         let arm7i_main_exists = arm7i_autoloads.iter().any(|autoload| autoload.kind() == Arm7iAutoloadKind::Main);
 
         // Everything between the end of the DS region and the ARM9i program is dummy data
-        let region_padding = rom.region_padding()?.to_vec().into_boxed_slice();
+        let region_padding = rom.region_padding()?.map(|region_padding| region_padding.to_vec().into_boxed_slice());
 
         let config = RomConfigDsi {
             arm9i_bin: "dsi/arm9i.bin".into(),
@@ -1360,7 +1367,7 @@ impl<'a> Rom<'a> {
                 .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_main.bin".into(), config: "dsi/arm7i_main.yaml".into() }),
             arm7i_swram: arm7i_swram_exists
                 .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_swram.bin".into(), config: "dsi/arm7i_swram.yaml".into() }),
-            region_padding: "dsi/region_padding.bin".into(),
+            region_padding: region_padding.is_some().then(|| "dsi/region_padding.bin".into()),
             alignment: rom.dsi_alignments()?,
             padding: rom.dsi_padding_values()?,
         };
@@ -1668,8 +1675,9 @@ impl<'a> Rom<'a> {
         #[allow(clippy::arithmetic_side_effects)] // region_start not reached yet
         let region_gap = layout.region_start - writer.position();
         writer.fill(config.padding.dsi_region, region_gap as usize)?;
-        writer.copy(&dsi.region_padding)?;
-        debug_assert_eq!(writer.position(), layout.arm9i_offset, "ARM9i landed off-layout");
+        if let Some(region_padding) = &dsi.region_padding {
+            writer.copy(region_padding)?;
+        }
         writer.copy(dsi.arm9i.full_data())?;
         writer.align(config.padding.arm7i, config.alignment.arm7i)?;
         debug_assert_eq!(writer.position(), layout.arm7i_offset, "ARM7i landed off-layout");

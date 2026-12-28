@@ -742,10 +742,14 @@ impl<'a> Rom<'a> {
     /// # Errors
     ///
     /// See [`Self::header`] and [`Header::dsi_region_start`].
-    pub fn region_padding(&'a self) -> Result<&'a [u8], RawHeaderError> {
+    pub fn region_padding(&'a self) -> Result<Option<&'a [u8]>, RawHeaderError> {
         let header = self.header()?;
         let region_start = header.dsi_region_start()?;
-        Ok(slice_data(&self.data, region_start..header.arm9i.offset, || "DSi region padding")?)
+        if region_start == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(slice_data(&self.data, region_start..header.arm9i.offset, || "DSi region padding")?))
+        }
     }
 }
 
