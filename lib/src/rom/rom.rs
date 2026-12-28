@@ -30,10 +30,11 @@ use crate::{
     error::OverflowError,
     io::{FileError, create_dir_all, create_file, create_file_and_dirs, open_file, read_file, read_to_string},
     rom::{
-        Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DsProgram, DsiAutoload, DsiAutoloadError,
-        DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError, DsiProgramError,
-        DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError, FileSystemTraverseError,
-        FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload, SECURE_AREA_SIZE,
+        Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DigestParams, DsProgram, DsiAutoload,
+        DsiAutoloadError, DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError,
+        DsiProgramError, DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError,
+        FileSystemTraverseError, FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
+        SECURE_AREA_SIZE,
         raw::{
             Arm7iAutoloadKind, Arm9iAutoloadKind, AutoloadKind, DSI_REGION_UNIT, FileAlloc, HeaderVersion, MultibootSignature,
             RawArm7Error, RawDsiProgramError, RawMultibootSignatureError, RawOverlayError,
@@ -1591,83 +1592,44 @@ impl<'a> Rom<'a> {
 
         let params = header_dsi.digest;
         Digest::check_params(&params)?;
-        const HASH_SIZE: u32 = size_of::<HmacSha1Signature>() as u32;
 
         // --------------------- Align NTR region size ---------------------
         writer.align(config.padding.digest_sector_hashtable, params.sector_size)?;
         let sector_hashtable_offset = writer.position();
         let ntr_region_start = size_of::<raw::Header>() as u32;
-        // sector hashtable is always after NTR region, and sector_size is not zero
-        #[allow(clippy::arithmetic_side_effects)]
-        let ntr_sectors = (sector_hashtable_offset - ntr_region_start) / params.sector_size;
 
         // Where the DSi area starts decides how many sectors it contributes, which decides how big the digest tables are,
         // which decides where the DS area ends. Start from the boundary the original ROM used and push it out if the DS area
         // no longer fits below it.
-        let arm9i_len = dsi.arm9i.full_data().len() as u32;
-        let arm7i_len = dsi.arm7i.full_data().len() as u32;
-        let mut ds_rom_region_end = header_dsi.ds_rom_region_end;
-        let layout: DsiLayout = loop {
-            #[allow(clippy::arithmetic_side_effects)] // 16x20-bit multiplication fits in 64 bits
-            let region_start: u32 = (ds_rom_region_end as u64 * DSI_REGION_UNIT as u64)
-                .try_into()
-                .map_err(|_| OverflowError::new("DSi region start"))?;
-            let arm9i_offset =
-                region_start.checked_add(dsi.region_padding.len() as u32).ok_or_else(|| OverflowError::new("ARM9i offset"))?;
-            let arm9i_end = arm9i_offset.checked_add(arm9i_len).ok_or_else(|| OverflowError::new("ARM9i end"))?;
-            let arm7i_offset = align_up(arm9i_end, config.alignment.arm7i, "ARM7i offset")?;
-            let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
-            let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
-            // rom_size_dsi is always greater than arm9i_offset, and sector_size is not zero
-            #[allow(clippy::arithmetic_side_effects)]
-            let twl_sectors = (rom_size_dsi - arm9i_offset) / params.sector_size;
+        #[allow(clippy::arithmetic_side_effects)] // 16x20-bit multiplication fits in 64 bits
+        let region_start: u32 = (header_dsi.ds_rom_region_end as u64 * DSI_REGION_UNIT as u64)
+            .try_into()
+            .map_err(|_| OverflowError::new("DS region end"))?;
 
-            let num_sectors = ntr_sectors.checked_add(twl_sectors).ok_or_else(|| OverflowError::new("hash sector count"))?;
-            let num_blocks = num_sectors.div_ceil(params.block_sector_count);
-            let block_hash_size =
-                params.block_sector_count.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("digest block size"))?;
-            let sector_hashtable_size =
-                num_blocks.checked_mul(block_hash_size).ok_or_else(|| OverflowError::new("sector hashtable size"))?;
-            let sector_hashtable_end = sector_hashtable_offset
-                .checked_add(sector_hashtable_size)
-                .ok_or_else(|| OverflowError::new("sector hashtable end"))?;
-            let block_hashtable_offset =
-                align_up(sector_hashtable_end, config.alignment.digest_block_hashtable, "block hashtable offset")?;
-            let block_hashtable_size =
-                num_blocks.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("block hashtable size"))?;
-            let block_hashtable_end = block_hashtable_offset
-                .checked_add(block_hashtable_size)
-                .ok_or_else(|| OverflowError::new("block hashtable end"))?;
-            let rom_size_ds = align_up(block_hashtable_end, config.alignment.rom_size_ds, "DS ROM size")?;
-
-            if rom_size_ds <= region_start {
-                break DsiLayout {
-                    region_start,
-                    arm9i_offset,
-                    arm7i_offset,
-                    rom_size_ds,
-                    rom_size_dsi,
-                    sector_hashtable_size,
-                    block_hashtable_offset,
-                    block_hashtable_size,
-                };
-            }
-            let needed = rom_size_ds.div_ceil(DSI_REGION_UNIT) as u16;
+        let layout = DsiLayout::calculate(config, &params, dsi, region_start, sector_hashtable_offset)?;
+        let layout = if header_dsi.ds_rom_region_end == 0 {
+            // Some DSiWare games do not set ds_rom_region_end
+            let needed = align_up(layout.rom_size_ds, 0x800, "DSi region start")?;
+            DsiLayout::calculate(config, &params, dsi, needed, sector_hashtable_offset)?
+        } else if layout.rom_size_ds > region_start {
+            let needed = layout.rom_size_ds.next_multiple_of(DSI_REGION_UNIT);
             log::warn!(
-                "DS area no longer fits below the DSi area, moving the region end from {ds_rom_region_end:#x} to {needed:#x}"
+                "DS area no longer fits below the DSi area, moving the region end from {region_start:#x} to {needed:#x}"
             );
-            ds_rom_region_end = needed;
+            DsiLayout::calculate(config, &params, dsi, needed, sector_hashtable_offset)?
+        } else {
+            layout
         };
 
         // --------------------- Reserve the digest tables ---------------------
         // Their contents cover the DSi area written below, so they get filled in afterwards.
         writer.fill(0, layout.sector_hashtable_size as usize)?;
         writer.align(config.padding.digest_block_hashtable, config.alignment.digest_block_hashtable)?;
-        debug_assert_eq!(writer.position(), layout.block_hashtable_offset, "digest block hashtable landed off-layout");
+        let block_hashtable_offset = writer.position();
         writer.fill(0, layout.block_hashtable_size as usize)?;
         writer.align(config.padding.rom_size_ds, config.alignment.rom_size_ds)?;
-        debug_assert_eq!(writer.position(), layout.rom_size_ds, "DS area ended off-layout");
-        context.rom_size = Some(layout.rom_size_ds);
+        let rom_size_ds = writer.position();
+        context.rom_size = Some(rom_size_ds);
 
         // --------------------- Write the DSi area ---------------------
         // The DSi-exclusive programs go in decrypted, so that the digest below sees them the way the DSi does. Modcrypt is
@@ -1678,17 +1640,22 @@ impl<'a> Rom<'a> {
         if let Some(region_padding) = &dsi.region_padding {
             writer.copy(region_padding)?;
         }
+        let arm9i_offset = writer.position();
         writer.copy(dsi.arm9i.full_data())?;
         writer.align(config.padding.arm7i, config.alignment.arm7i)?;
-        debug_assert_eq!(writer.position(), layout.arm7i_offset, "ARM7i landed off-layout");
+        let arm7i_offset = writer.position();
         writer.copy(dsi.arm7i.full_data())?;
         #[allow(clippy::arithmetic_side_effects)] // rom_size_dsi not reached yet
         let dsi_gap = layout.rom_size_dsi - writer.position();
         writer.fill(config.padding.rom_size_dsi, dsi_gap as usize)?;
 
+        let arm9i_len = dsi.arm9i.full_data().len() as u32;
+        let arm7i_len = dsi.arm7i.full_data().len() as u32;
+
         // --------------------- Content SHA1-HMACs ---------------------
         #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-        let sha1_hmac_arm9 = hmac_sha1.compute(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
+        let sha1_hmac_arm9 =
+            header_dsi.has_sha1_hmac_arm9.then(|| hmac_sha1.compute(&self.arm9.full_data()[SECURE_AREA_SIZE..]));
         let sha1_hmac_banner = hmac_sha1.compute(banner.full_data());
         let sha1_hmac_arm9i = hmac_sha1.compute(dsi.arm9i.full_data());
         let sha1_hmac_arm7i = hmac_sha1.compute(dsi.arm7i.full_data());
@@ -1705,7 +1672,7 @@ impl<'a> Rom<'a> {
             &params,
             writer.data(),
             ntr_region_start..sector_hashtable_offset,
-            layout.arm9i_offset..layout.rom_size_dsi,
+            arm9i_offset..layout.rom_size_dsi,
         )?;
         if encrypted_secure_area.is_some() {
             writer.copy_to(&original_secure_area, arm9_offset)?;
@@ -1728,28 +1695,27 @@ impl<'a> Rom<'a> {
                 writer,
                 &modcrypt,
                 &dsi.arm9i,
-                layout.arm9i_offset,
+                arm9i_offset,
                 &header_context.sha1_hmac_arm9_with_secure_area,
                 "ARM9i",
             )?;
-            modcrypt_area_2 = encrypt_dsi_program(
-                writer,
-                &modcrypt,
-                &dsi.arm7i,
-                layout.arm7i_offset,
-                &header_context.sha1_hmac_arm7,
-                "ARM7i",
-            )?;
+            modcrypt_area_2 =
+                encrypt_dsi_program(writer, &modcrypt, &dsi.arm7i, arm7i_offset, &header_context.sha1_hmac_arm7, "ARM7i")?;
         }
 
         // --------------------- Fill in the digest tables ---------------------
         let rom_end = writer.position();
         writer.set_position(sector_hashtable_offset)?;
         writer.copy(digest.sector_hashtable())?;
-        writer.set_position(layout.block_hashtable_offset)?;
+        writer.set_position(block_hashtable_offset)?;
         writer.copy(digest.block_hashtable())?;
         writer.set_position(rom_end)?;
 
+        let ds_rom_region_end = if header_dsi.ds_rom_region_end > 0 {
+            region_start.div_ceil(DSI_REGION_UNIT) as u16
+        } else {
+            0
+        };
         #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
         let region_end_delta = ds_rom_region_end - header_dsi.ds_rom_region_end;
         let dsi_rom_region_end = header_dsi
@@ -1758,13 +1724,13 @@ impl<'a> Rom<'a> {
             .ok_or_else(|| OverflowError::new("DSi ROM region end"))?;
         Ok(Some(DsiBuildContext {
             arm9i: ProgramOffset {
-                offset: layout.arm9i_offset,
+                offset: arm9i_offset,
                 entry: dsi.arm9i.offsets().entry_function,
                 base_addr: dsi.arm9i.offsets().base_address,
                 size: arm9i_len,
             },
             arm7i: ProgramOffset {
-                offset: layout.arm7i_offset,
+                offset: arm7i_offset,
                 entry: dsi.arm7i.offsets().entry_function,
                 base_addr: dsi.arm7i.offsets().base_address,
                 size: arm7i_len,
@@ -1776,9 +1742,9 @@ impl<'a> Rom<'a> {
             #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
             digest_ds_area: TableOffset { offset: ntr_region_start, size: sector_hashtable_offset - ntr_region_start },
             #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
-            digest_dsi_area: TableOffset { offset: layout.arm9i_offset, size: layout.rom_size_dsi - layout.arm9i_offset },
+            digest_dsi_area: TableOffset { offset: arm9i_offset, size: layout.rom_size_dsi - arm9i_offset },
             digest_sector_hashtable: TableOffset { offset: sector_hashtable_offset, size: layout.sector_hashtable_size },
-            digest_block_hashtable: TableOffset { offset: layout.block_hashtable_offset, size: layout.block_hashtable_size },
+            digest_block_hashtable: TableOffset { offset: block_hashtable_offset, size: layout.block_hashtable_size },
             rom_size_dsi: layout.rom_size_dsi,
             ds_rom_region_end,
             dsi_rom_region_end,
@@ -1990,7 +1956,7 @@ pub struct DsiBuildContext {
     /// DSi ROM region end in multiples of 0x80000.
     pub dsi_rom_region_end: u16,
     /// SHA1-HMAC of the ARM9 program excluding its secure area.
-    pub sha1_hmac_arm9: [u8; 0x14],
+    pub sha1_hmac_arm9: Option<[u8; 0x14]>,
     /// SHA1-HMAC of the digest block hashtable.
     pub sha1_hmac_digest: [u8; 0x14],
     /// SHA1-HMAC of the banner.
@@ -2046,13 +2012,64 @@ impl Default for RomLoadOptions<'_> {
 /// Offsets worked out while laying out the DSi area, see [`Rom::build_dsi_area`].
 struct DsiLayout {
     region_start: u32,
-    arm9i_offset: u32,
-    arm7i_offset: u32,
     rom_size_ds: u32,
     rom_size_dsi: u32,
     sector_hashtable_size: u32,
-    block_hashtable_offset: u32,
     block_hashtable_size: u32,
+}
+
+impl DsiLayout {
+    fn calculate(
+        config: &RomConfigDsi,
+        params: &DigestParams,
+        dsi: &DsiArea<'_>,
+        region_start: u32,
+        sector_hashtable_offset: u32,
+    ) -> Result<DsiLayout, RomBuildError> {
+        let arm9i_offset = if let Some(region_padding) = &dsi.region_padding {
+            region_start.checked_add(region_padding.len() as u32).ok_or_else(|| OverflowError::new("ARM9i offset"))?
+        } else {
+            region_start
+        };
+
+        let arm9i_len = dsi.arm9i.full_data().len() as u32;
+        let arm7i_len = dsi.arm7i.full_data().len() as u32;
+
+        let arm9i_end = arm9i_offset.checked_add(arm9i_len).ok_or_else(|| OverflowError::new("ARM9i end"))?;
+        let arm7i_offset = align_up(arm9i_end, config.alignment.arm7i, "ARM7i offset")?;
+        let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
+        let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
+
+        let ntr_region_start = size_of::<raw::Header>() as u32;
+        // sector hashtable is always after NTR region, and sector_size is not zero
+        #[allow(clippy::arithmetic_side_effects)]
+        let ntr_sectors = (sector_hashtable_offset - ntr_region_start) / params.sector_size;
+
+        // rom_size_dsi is always greater than arm9i_offset, and sector_size is not zero
+        #[allow(clippy::arithmetic_side_effects)]
+        let twl_sectors = (rom_size_dsi - arm9i_offset) / params.sector_size;
+
+        let num_sectors = ntr_sectors.checked_add(twl_sectors).ok_or_else(|| OverflowError::new("hash sector count"))?;
+        let num_blocks = num_sectors.div_ceil(params.block_sector_count);
+        const HASH_SIZE: u32 = size_of::<HmacSha1Signature>() as u32;
+        let block_hash_size =
+            params.block_sector_count.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("digest block size"))?;
+        let sector_hashtable_size =
+            num_blocks.checked_mul(block_hash_size).ok_or_else(|| OverflowError::new("sector hashtable size"))?;
+        let sector_hashtable_end = sector_hashtable_offset
+            .checked_add(sector_hashtable_size)
+            .ok_or_else(|| OverflowError::new("sector hashtable end"))?;
+
+        let block_hashtable_offset =
+            align_up(sector_hashtable_end, config.alignment.digest_block_hashtable, "block hashtable offset")?;
+        let block_hashtable_size =
+            num_blocks.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("block hashtable size"))?;
+        let block_hashtable_end = block_hashtable_offset
+            .checked_add(block_hashtable_size)
+            .ok_or_else(|| OverflowError::new("block hashtable end"))?;
+        let rom_size_ds = align_up(block_hashtable_end, config.alignment.rom_size_ds, "DS ROM size")?;
+        Ok(DsiLayout { region_start, rom_size_ds, rom_size_dsi, sector_hashtable_size, block_hashtable_size })
+    }
 }
 
 fn encrypt_dsi_program<P: DsProgram>(
