@@ -1643,6 +1643,8 @@ impl<'a> Rom<'a> {
         }
         let arm9i_offset = writer.position();
         writer.copy(dsi.arm9i.full_data())?;
+        let arm9i_len = dsi.arm9i.full_data().len() as u32;
+        writer.fill(config.padding.arm7i, MIN_ARM9I_SIZE.saturating_sub(arm9i_len) as usize)?;
         writer.align(config.padding.arm7i, config.alignment.arm7i)?;
         let arm7i_offset = writer.position();
         writer.copy(dsi.arm7i.full_data())?;
@@ -1650,7 +1652,6 @@ impl<'a> Rom<'a> {
         let dsi_gap = layout.rom_size_dsi - writer.position();
         writer.fill(config.padding.rom_size_dsi, dsi_gap as usize)?;
 
-        let arm9i_len = dsi.arm9i.full_data().len() as u32;
         let arm7i_len = dsi.arm7i.full_data().len() as u32;
 
         // --------------------- Content SHA1-HMACs ---------------------
@@ -2020,6 +2021,9 @@ impl Default for RomLoadOptions<'_> {
     }
 }
 
+/// Minimum space reserved for the ARM9i program in the ROM. Smaller programs are padded to this size.
+const MIN_ARM9I_SIZE: u32 = 0x4000;
+
 /// Offsets worked out while laying out the DSi area, see [`Rom::build_dsi_area`].
 struct DsiLayout {
     region_start: u32,
@@ -2046,7 +2050,8 @@ impl DsiLayout {
         let arm9i_len = dsi.arm9i.full_data().len() as u32;
         let arm7i_len = dsi.arm7i.full_data().len() as u32;
 
-        let arm9i_end = arm9i_offset.checked_add(arm9i_len).ok_or_else(|| OverflowError::new("ARM9i end"))?;
+        let arm9i_end =
+            arm9i_offset.checked_add(arm9i_len.max(MIN_ARM9I_SIZE)).ok_or_else(|| OverflowError::new("ARM9i end"))?;
         let arm7i_offset = align_up(arm9i_end, config.alignment.arm7i, "ARM7i offset")?;
         let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
         let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
