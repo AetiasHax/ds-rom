@@ -7,6 +7,7 @@ use super::{
     RawFatError, RawFntError, RawHeaderError, RawOverlayError,
 };
 use crate::{
+    crypto::modcrypt::Modcrypt,
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
     io::{FileError, open_file, write_file},
     rom::{
@@ -203,7 +204,7 @@ impl<'a> Rom<'a> {
         Header::borrow_from_slice(self.data.as_ref())
     }
 
-    /// Returns the ARM9 program of this [`Rom`].
+    /// Returns the ARM9 program of this [`Rom`]. If the ARM9 program is Modcrypted, it will be decrypted.
     ///
     /// # Errors
     ///
@@ -212,7 +213,15 @@ impl<'a> Rom<'a> {
         let header = self.header()?;
         let start = header.arm9.offset;
         let end = start.checked_add(header.arm9.size).ok_or_else(|| OverflowError::new("ARM9 end offset"))?;
-        let data = slice_data(&self.data, start..end, || "ARM9")?;
+        let mut data = Cow::Borrowed(slice_data(&self.data, start..end, || "ARM9")?);
+        if header.arm9_modcrypted()
+            && let Some(modcrypt) = header.modcrypt()
+        {
+            let size = (header.modcrypt_area_1.size as usize).min(data.len());
+            let counter = Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area);
+            #[allow(clippy::indexing_slicing)] // size is never higher than data.len()
+            modcrypt.apply(counter, &mut data.to_mut()[..size]);
+        }
 
         let footer = self.arm9_footer()?;
         let build_info_offset = if header.arm9_build_info_offset == 0 {
@@ -229,7 +238,7 @@ impl<'a> Rom<'a> {
         };
 
         let arm9 = Arm9::new(
-            Cow::Borrowed(data),
+            data,
             Arm9Offsets {
                 base_address: header.arm9.base_addr,
                 entry_function: header.arm9.entry,
@@ -689,6 +698,9 @@ impl<'a> Rom<'a> {
             0
         } else if modcrypt_area.offset == program.offset {
             modcrypt_area.size
+        } else if modcrypt_area.offset == header.arm9.offset {
+            // The area covers the ARM9 program instead, see `Self::arm9`
+            0
         } else {
             log::warn!(
                 "Modcrypt area at {:#x} does not start at the {name} program at {:#x}, leaving it encrypted",

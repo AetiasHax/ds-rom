@@ -1682,7 +1682,7 @@ impl<'a> Rom<'a> {
         // --------------------- Modcrypt ---------------------
         let mut modcrypt_area_1 = TableOffset::default();
         let mut modcrypt_area_2 = TableOffset::default();
-        if dsi.arm9i.is_modcrypted() || dsi.arm7i.is_modcrypted() {
+        if header_dsi.arm9_modcrypted || dsi.arm9i.is_modcrypted() || dsi.arm7i.is_modcrypted() {
             let gamecode = self.header.original.gamecode;
             let modcrypt = if header_dsi.dsi_flags.modcrypt_debug_key() || header_ds_post_dsi.dsi_flags_2.developer_app() {
                 let key = self.header.build_modcrypt_debug_key()?;
@@ -1692,14 +1692,24 @@ impl<'a> Rom<'a> {
             };
             #[allow(clippy::unwrap_used)] // context.dsi_header is always set before this function
             let header_context = context.dsi_header.as_ref().unwrap();
-            modcrypt_area_1 = encrypt_dsi_program(
-                writer,
-                &modcrypt,
-                &dsi.arm9i,
-                arm9i_offset,
-                &header_context.sha1_hmac_arm9_with_secure_area,
-                "ARM9i",
-            )?;
+            modcrypt_area_1 = if header_dsi.arm9_modcrypted {
+                // The first Modcrypt area covers the ARM9 program instead of the ARM9i program
+                let size = self.arm9.full_data().len();
+                let start = arm9_offset as usize;
+                let counter = Modcrypt::counter(&header_context.sha1_hmac_arm9_with_secure_area);
+                #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // ARM9 is always written at this point
+                modcrypt.apply(counter, &mut writer.data_mut()[start..start + size]);
+                TableOffset { offset: arm9_offset, size: align_up(size as u32, 16, "ARM9 modcrypt area")? }
+            } else {
+                encrypt_dsi_program(
+                    writer,
+                    &modcrypt,
+                    &dsi.arm9i,
+                    arm9i_offset,
+                    &header_context.sha1_hmac_arm9_with_secure_area,
+                    "ARM9i",
+                )?
+            };
             modcrypt_area_2 =
                 encrypt_dsi_program(writer, &modcrypt, &dsi.arm7i, arm7i_offset, &header_context.sha1_hmac_arm7, "ARM7i")?;
         }

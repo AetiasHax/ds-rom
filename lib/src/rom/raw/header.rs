@@ -304,6 +304,11 @@ impl Header {
         }
     }
 
+    /// Returns whether the first Modcrypt area covers the ARM9 program, as opposed to the ARM9i program.
+    pub fn arm9_modcrypted(&self) -> bool {
+        self.dsi_flags.modcrypted() && self.modcrypt_area_1.size != 0 && self.modcrypt_area_1.offset == self.arm9.offset
+    }
+
     /// Returns the DSi region start offset.
     pub fn dsi_region_start(&self) -> Result<u32, RawHeaderError> {
         #[allow(clippy::arithmetic_side_effects)] // 16x20-bit multiplication fits in 64 bits

@@ -149,6 +149,9 @@ pub struct HeaderDsi {
     pub sd_private_sav_size: u32,
     /// Whether the game has a SHA1-HMAC checksum of decrypted ARM9.
     pub has_sha1_hmac_arm9: bool,
+    /// Whether the ARM9 program is modcrypted instead of the ARM9i program.
+    #[serde(default)]
+    pub arm9_modcrypted: bool,
 }
 
 /// Returns the build info offset to put in the ROM header, which is either absolute or relative to the start of the program
@@ -262,6 +265,7 @@ impl Header {
                 sd_public_sav_size: header.sd_public_sav_size,
                 sd_private_sav_size: header.sd_private_sav_size,
                 has_sha1_hmac_arm9: header.sha1_hmac_arm9.iter().any(|x| *x != 0),
+                arm9_modcrypted: header.arm9_modcrypted(),
             }),
         }
     }
