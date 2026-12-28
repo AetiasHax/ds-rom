@@ -1425,8 +1425,9 @@ impl<'a> Rom<'a> {
             writer.copy(raw_table.as_bytes())?;
 
             // --------------------- Write ARM9 overlays ---------------------
+            // Overlays in the DSi area are written later, see `Self::build_dsi_area`
             #[allow(clippy::indexing_slicing)] // file_allocs covers every overlay's file ID
-            for overlay in self.arm9_overlay_table.overlays() {
+            for overlay in self.arm9_overlay_table.overlays().iter().filter(|overlay| !self.is_in_dsi_area(overlay)) {
                 writer.align(self.config.padding.arm9_overlays, self.config.alignment.arm9_overlay)?;
                 let start = writer.position();
                 let end = start
@@ -1570,6 +1571,10 @@ impl<'a> Rom<'a> {
         Ok(raw::Rom::new(writer.into_vec()))
     }
 
+    fn is_in_dsi_area(&self, overlay: &Overlay) -> bool {
+        self.dsi.is_some() && overlay.info().in_dsi_area
+    }
+
     fn build_dsi_area(
         &self,
         writer: &mut ByteWriter,
@@ -1606,18 +1611,25 @@ impl<'a> Rom<'a> {
             .try_into()
             .map_err(|_| OverflowError::new("DS region end"))?;
 
-        let layout = DsiLayout::calculate(config, &params, dsi, region_start, sector_hashtable_offset)?;
+        let dsi_overlays =
+            self.arm9_overlay_table.overlays().iter().filter(|overlay| self.is_in_dsi_area(overlay)).collect::<Vec<_>>();
+        let overlay_alignment = self.config.alignment.arm9_overlay;
+        let calculate_layout = |region_start: u32| {
+            DsiLayout::calculate(config, &params, dsi, &dsi_overlays, overlay_alignment, region_start, sector_hashtable_offset)
+        };
+
+        let layout = calculate_layout(region_start)?;
         let layout = if header_dsi.ds_rom_region_end == 0 {
             // Some (all?) DSiWare titles do not set ds_rom_region_end
             let after_ds = layout.rom_size_ds.checked_add(1).ok_or_else(|| OverflowError::new("DSi region start"))?;
             let needed = align_up(after_ds, 0x400, "DSi region start")?;
-            DsiLayout::calculate(config, &params, dsi, needed, sector_hashtable_offset)?
+            calculate_layout(needed)?
         } else if layout.rom_size_ds > region_start {
             let needed = layout.rom_size_ds.next_multiple_of(DSI_REGION_UNIT);
             log::warn!(
                 "DS area no longer fits below the DSi area, moving the region end from {region_start:#x} to {needed:#x}"
             );
-            DsiLayout::calculate(config, &params, dsi, needed, sector_hashtable_offset)?
+            calculate_layout(needed)?
         } else {
             layout
         };
@@ -1645,6 +1657,18 @@ impl<'a> Rom<'a> {
         writer.copy(dsi.arm9i.full_data())?;
         let arm9i_len = dsi.arm9i.full_data().len() as u32;
         writer.fill(config.padding.arm7i, MIN_ARM9I_SIZE.saturating_sub(arm9i_len) as usize)?;
+        #[allow(clippy::unwrap_used)] // context.fat_offset is always set before this function
+        let fat_offset = context.fat_offset.as_ref().unwrap().offset;
+        for overlay in &dsi_overlays {
+            writer.align(self.config.padding.arm9_overlays, overlay_alignment)?;
+            let start = writer.position();
+            writer.copy(overlay.full_data())?;
+            let file_alloc = FileAlloc { start, end: writer.position() };
+            // The FAT was written before the DSi area, so fill in the missing entry
+            #[allow(clippy::arithmetic_side_effects)] // the FAT covers every overlay's file ID
+            let file_alloc_offset = fat_offset + overlay.file_id() * size_of::<FileAlloc>() as u32;
+            writer.copy_to(bytemuck::bytes_of(&file_alloc), file_alloc_offset)?;
+        }
         writer.align(config.padding.arm7i, config.alignment.arm7i)?;
         let arm7i_offset = writer.position();
         writer.copy(dsi.arm7i.full_data())?;
@@ -2038,6 +2062,8 @@ impl DsiLayout {
         config: &RomConfigDsi,
         params: &DigestParams,
         dsi: &DsiArea<'_>,
+        overlays: &[&Overlay<'_>],
+        overlay_alignment: u32,
         region_start: u32,
         sector_hashtable_offset: u32,
     ) -> Result<DsiLayout, RomBuildError> {
@@ -2052,7 +2078,13 @@ impl DsiLayout {
 
         let arm9i_end =
             arm9i_offset.checked_add(arm9i_len.max(MIN_ARM9I_SIZE)).ok_or_else(|| OverflowError::new("ARM9i end"))?;
-        let arm7i_offset = align_up(arm9i_end, config.alignment.arm7i, "ARM7i offset")?;
+        let mut overlays_end = arm9i_end;
+        for overlay in overlays {
+            overlays_end = align_up(overlays_end, overlay_alignment, "DSi area overlay offset")?
+                .checked_add(overlay.full_data().len() as u32)
+                .ok_or_else(|| OverflowError::new(format!("end of ARM9 overlay {}", overlay.id())))?;
+        }
+        let arm7i_offset = align_up(overlays_end, config.alignment.arm7i, "ARM7i offset")?;
         let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
         let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
 

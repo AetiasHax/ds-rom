@@ -147,10 +147,13 @@ impl<'a> Overlay<'a> {
             .ok_or_else(|| NotInFatSnafu { overlay_id: overlay.id, file_id: overlay.file_id }.build())?;
         let data = slice_data(rom.data(), alloc.range(), || format!("file offset range of ARM9 overlay {}", overlay.id))?;
 
+        let header = rom.header()?;
+        let in_dsi_area = header.has_dsi_area() && alloc.start >= header.arm9i.offset;
+
         let mut parsed_overlay = Self {
             originally_compressed: overlay.flags.is_compressed(),
             originally_signed: overlay.flags.is_signed(),
-            info: OverlayInfo::new(overlay),
+            info: OverlayInfo { in_dsi_area, ..OverlayInfo::new(overlay) },
             signature: None,
             data: Cow::Borrowed(data),
             dsprot_state: DsProtState::None,
@@ -458,10 +461,14 @@ pub struct OverlayInfo {
     pub file_id: u32,
     /// Whether the overlay is compressed.
     pub compressed: bool,
+    /// Whether the overlay is stored in the DSi area, between the ARM9i and ARM7i programs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_dsi_area: bool,
 }
 
 impl OverlayInfo {
-    /// Creates a new [`OverlayInfo`] from raw data.
+    /// Creates a new [`OverlayInfo`] from raw data. The raw overlay doesn't tell where it's stored in the ROM, so
+    /// [`Self::in_dsi_area`] is set to `false`.
     pub fn new(overlay: &raw::Overlay) -> Self {
         Self {
             id: overlay.id,
@@ -472,6 +479,7 @@ impl OverlayInfo {
             ctor_end: overlay.ctor_end,
             file_id: overlay.file_id,
             compressed: overlay.flags.is_compressed(),
+            in_dsi_area: false,
         }
     }
 }
@@ -491,6 +499,7 @@ mod tests {
             ctor_end: 0,
             file_id: 0,
             compressed: false,
+            in_dsi_area: false,
         };
         let options =
             OverlayOptions { originally_compressed: false, originally_signed: false, info, dsprot_state: DsProtState::None };
