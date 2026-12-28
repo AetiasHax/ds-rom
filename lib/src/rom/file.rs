@@ -827,7 +827,7 @@ impl<'a> FileSystem<'a> {
 
     /// Returns `true` if the file system contains any type of file besides overlays.
     pub fn contains_assets(&self) -> bool {
-        self.files.len() > self.num_overlays
+        !self.files.is_empty()
     }
 }
 
@@ -990,6 +990,14 @@ mod tests {
             [path_order(0, 0x400, false), path_order(1, 0x200, false), path_order(3, 0x200, true), path_order(2, 0x200, true)];
         paths.sort_unstable();
         assert_eq!(paths.map(|path| path.id), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn contains_assets_with_fewer_files_than_overlays() {
+        let mut files = FileSystem::new(2);
+        assert!(!files.contains_assets());
+        files.make_child_file("file.bin".to_string(), ROOT_DIR_ID, vec![1, 2, 3]).unwrap();
+        assert!(files.contains_assets());
     }
 
     #[test]
