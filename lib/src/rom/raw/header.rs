@@ -491,7 +491,7 @@ impl Capacity {
     /// Calculates the needed capacity from a given ROM size.
     pub fn from_size(size: u32) -> Self {
         #[allow(clippy::arithmetic_side_effects)] // u32::leading_zeros returns at most 32
-        let bits = 32 - size.next_power_of_two().leading_zeros() as u8;
+        let bits = 32 - size.saturating_sub(1).leading_zeros() as u8; // log2, rounded up
         Self(bits.saturating_sub(17))
     }
 }
@@ -790,6 +790,17 @@ impl Display for DsiFlags2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_from_size() {
+        assert_eq!(Capacity::from_size(0).0, 0);
+        assert_eq!(Capacity::from_size(0x20000).0, 0);
+        assert_eq!(Capacity::from_size(0x20001).0, 1);
+        assert_eq!(Capacity::from_size(0x14d000).0, 4);
+        assert_eq!(Capacity::from_size(0x200000).0, 4);
+        assert_eq!(Capacity::from_size(0x200001).0, 5);
+        assert_eq!(Capacity::from_size(u32::MAX).0, 15);
+    }
 
     #[test]
     fn capacity_display() {

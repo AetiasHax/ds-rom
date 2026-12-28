@@ -282,13 +282,14 @@ impl Header {
         let arm9_offset = context.arm9_offset.ok_or_else(|| MissingContextSnafu { what: "ARM9 offset" }.build())?;
         let arm7_offset = context.arm7_offset.ok_or_else(|| MissingContextSnafu { what: "ARM7 offset" }.build())?;
         let rom_size = context.rom_size.ok_or_else(|| MissingContextSnafu { what: "ROM size" }.build())?;
+        let total_rom_size = context.dsi.as_ref().map_or(rom_size, |dsi| dsi.rom_size_dsi.max(rom_size));
         let mut header = raw::Header {
             title: AsciiArray::from_str(&self.original.title)?,
             gamecode: self.original.gamecode,
             makercode: self.original.makercode,
             unitcode: self.original.unitcode,
             seed_select: self.original.seed_select,
-            capacity: Capacity::from_size(rom_size),
+            capacity: Capacity::from_size(total_rom_size),
             reserved0: [0; 7],
             dsi_flags: DsiFlags::new(),
             ds_flags: self.original.ds_flags,
