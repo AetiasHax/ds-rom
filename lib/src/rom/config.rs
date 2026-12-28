@@ -22,10 +22,12 @@ pub struct RomConfig {
     /// Path to ARM7 YAML, deserializes into [`Arm7Offsets`](crate::rom::Arm7Offsets).
     pub arm7_config: PathBuf,
 
+    /// Path to Main autoload files
+    pub main_autoload: Option<RomConfigAutoload>,
     /// Path to ITCM files
-    pub itcm: RomConfigAutoload,
+    pub itcm: Option<RomConfigAutoload>,
     /// Path to DTCM files
-    pub dtcm: RomConfigAutoload,
+    pub dtcm: Option<RomConfigAutoload>,
     /// Path to unknown autoloads
     #[serde(skip_serializing_if = "Vec::is_empty", default = "Vec::new")]
     pub unknown_autoloads: Vec<RomConfigUnknownAutoload>,
@@ -38,10 +40,8 @@ pub struct RomConfig {
     /// Path to banner YAML, deserializes into [`Banner`](crate::rom::Banner).
     pub banner: PathBuf,
 
-    /// Path to asset files directory
-    pub files_dir: PathBuf,
-    /// Path to path order file
-    pub path_order: PathBuf,
+    /// Path to asset files and path order file
+    pub files: Option<FilesConfig>,
 
     /// Path to HMAC SHA1 key file for ARM9
     pub arm9_hmac_sha1_key: Option<PathBuf>,
@@ -60,23 +60,40 @@ pub struct RomConfig {
     pub padding: RomConfigPaddingValues,
 }
 
+/// Path to asset files and path order file
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FilesConfig {
+    /// Path to asset files directory
+    pub files_dir: PathBuf,
+    /// Path to path order file
+    pub path_order: PathBuf,
+}
+
 /// Paths and layout for the DSi area of a DSi-enhanced or DSi-exclusive ROM.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct RomConfigDsi {
-    /// Path to ARM9i binary, stored decrypted.
+    /// Path to ARM9i binary.
     pub arm9i_bin: PathBuf,
-    /// Path to ARM9i YAML, deserializes into [`DsiProgramOffsets`](crate::rom::DsiProgramOffsets).
+    /// Path to ARM9i config YAML, deserializes into [`DsiProgramOffsets`](crate::rom::DsiProgramOffsets).
     pub arm9i_config: PathBuf,
 
-    /// Path to ARM7i binary, stored decrypted.
+    /// Path to ARM9i's main autoload files
+    pub arm9i_main: Option<RomConfigDsiAutoload>,
+
+    /// Path to ARM7i binary.
     pub arm7i_bin: PathBuf,
-    /// Path to ARM7i YAML, deserializes into [`DsiProgramOffsets`](crate::rom::DsiProgramOffsets).
+    /// Path to ARM7i config YAML, deserializes into [`DsiProgramOffsets`](crate::rom::DsiProgramOffsets).
     pub arm7i_config: PathBuf,
+
+    /// Path to ARM7i's main autoload files
+    pub arm7i_main: Option<RomConfigDsiAutoload>,
+    /// Path to ARM7i's SWRAM autoload files
+    pub arm7i_swram: Option<RomConfigDsiAutoload>,
 
     /// Path to the filler between the end of the DS area and the ARM9i program. ROM mastering leaves data here that cannot
     /// be derived from anything else in the ROM, so it is preserved verbatim. Its length also sets the ARM9i offset within
     /// the DSi area. Not covered by any digest or SHA1-HMAC.
-    pub region_padding: PathBuf,
+    pub region_padding: Option<PathBuf>,
 
     /// Alignment of DSi area sections.
     pub alignment: RomConfigDsiAlignment,
@@ -119,6 +136,15 @@ pub struct RomConfigAutoload {
     /// Path to binary
     pub bin: PathBuf,
     /// Path to YAML, deserializes into [`AutoloadInfo`](crate::rom::raw::AutoloadInfo).
+    pub config: PathBuf,
+}
+
+/// Path to DSi autoload files
+#[derive(Serialize, Deserialize, Clone)]
+pub struct RomConfigDsiAutoload {
+    /// Path to binary
+    pub bin: PathBuf,
+    /// Path to YAML, deserializes into [`DsiAutoloadInfo`](crate::rom::raw::DsiAutoloadInfo).
     pub config: PathBuf,
 }
 
@@ -183,5 +209,5 @@ pub struct RomConfigPaddingValues {
     /// Before files in the file image block.
     pub file_image: u8,
     /// Aligning the ROM size to a power of two.
-    pub rom: u8,
+    pub rom: Option<u8>,
 }

@@ -30,12 +30,14 @@ use crate::{
     error::OverflowError,
     io::{FileError, create_dir_all, create_file, create_file_and_dirs, open_file, read_file, read_to_string},
     rom::{
-        Arm7i, Arm9DsProtInfoError, Arm9WithTcmsOptions, Arm9i, AutoloadError, DsProgram, DsiBuildInfo, DsiBuildInfoError,
-        DsiProgramCompressError, DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError,
-        FileSystemTraverseError, HeaderPadding, OverlayDsProtError, RomConfig,
+        Arm7i, Arm9DsProtInfoError, Arm9WithAutoloadsOptions, Arm9i, AutoloadError, DigestParams, DsProgram, DsiAutoload,
+        DsiAutoloadError, DsiBuildInfoError, DsiProgramAutoloadError, DsiProgramCodeError, DsiProgramCompressError,
+        DsiProgramError, DsiProgramOffsets, DsiProgramOptions, FileSystemLoadError, FileSystemPathOrderError,
+        FileSystemTraverseError, FilesConfig, HeaderPadding, OverlayDsProtError, RomConfig, RomConfigDsiAutoload,
+        SECURE_AREA_SIZE,
         raw::{
-            DSI_REGION_UNIT, FileAlloc, MultibootSignature, RawArm7Error, RawDsiProgramError, RawMultibootSignatureError,
-            RawOverlayError,
+            Arm7iAutoloadKind, Arm9iAutoloadKind, AutoloadKind, DSI_REGION_UNIT, FileAlloc, HeaderVersion, MultibootSignature,
+            RawArm7Error, RawDsiProgramError, RawMultibootSignatureError, RawOverlayError,
         },
     },
     writer::{ByteWriter, ByteWriterError, align_up},
@@ -68,7 +70,7 @@ pub struct DsiArea<'a> {
     /// ARM7i program, stored decrypted.
     pub arm7i: Arm7i<'a>,
     /// Filler between the DS and DSi areas, see [`RomConfigDsi::region_padding`].
-    pub region_padding: Box<[u8]>,
+    pub region_padding: Option<Box<[u8]>>,
 }
 
 /// Errors related to [`Rom::extract`].
@@ -212,6 +214,24 @@ pub enum RomExtractError {
         /// Source error.
         source: FileSystemPathOrderError,
     },
+    /// See [`DsiProgramCompressError`].
+    #[snafu(transparent)]
+    DsiProgramCompress {
+        /// Source error.
+        source: DsiProgramCompressError,
+    },
+    /// See [`DsiBuildInfoError`].
+    #[snafu(transparent)]
+    DsiBuildInfo {
+        /// Source error.
+        source: DsiBuildInfoError,
+    },
+    /// See [`DsiProgramAutoloadError`].
+    #[snafu(transparent)]
+    DsiProgramAutoload {
+        /// Source error.
+        source: DsiProgramAutoloadError,
+    },
 }
 
 /// Errors related to [`Rom::build`].
@@ -266,7 +286,7 @@ pub enum RomBuildError {
         backtrace: Backtrace,
     },
     /// Occurs when a DSi ROM is built without the SHA1-HMAC key needed for its digest tables and content hashes.
-    #[snafu(display("a DSi ROM needs an ARM9 SHA1-HMAC key to compute its digest tables:\n{backtrace}"))]
+    #[snafu(display("a DSi ROM needs an ARM9 SHA1-HMAC key to compute digests and hashes:\n{backtrace}"))]
     DsiHmacSha1KeyNeeded {
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
@@ -426,10 +446,26 @@ pub enum RomSaveError {
         backtrace: Backtrace,
     },
     /// Occurs when an autoload was not found in the config.
-    #[snafu(display("autoload index {index} not found in config:\n{backtrace}"))]
+    #[snafu(display("autoload {kind} not found in config:\n{backtrace}"))]
     AutoloadNotFound {
         /// The index of the autoload that was missing.
-        index: u32,
+        kind: AutoloadKind,
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// Occurs when an ARM9i autoload was not found in the config.
+    #[snafu(display("ARM9i autoload {kind} not found in config:\n{backtrace}"))]
+    Arm9iAutoloadNotFound {
+        /// The index of the autoload that was missing.
+        kind: Arm9iAutoloadKind,
+        /// Backtrace to the source of the error.
+        backtrace: Backtrace,
+    },
+    /// Occurs when an ARM7i autoload was not found in the config.
+    #[snafu(display("ARM7i autoload {kind} not found in config:\n{backtrace}"))]
+    Arm7iAutoloadNotFound {
+        /// The index of the autoload that was missing.
+        kind: Arm7iAutoloadKind,
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
     },
@@ -484,6 +520,30 @@ pub enum RomSaveError {
     DsiBuildInfo {
         /// Source error.
         source: DsiBuildInfoError,
+    },
+    /// See [`DsiProgramCodeError`].
+    #[snafu(transparent)]
+    DsiProgramCode {
+        /// Source error.
+        source: DsiProgramCodeError,
+    },
+    /// See [`DsiProgramAutoloadError`].
+    #[snafu(transparent)]
+    DsiProgramAutoload {
+        /// Source error.
+        source: DsiProgramAutoloadError,
+    },
+    /// See [`DsiAutoloadError`].
+    #[snafu(transparent)]
+    DsiAutoload {
+        /// Source error.
+        source: DsiAutoloadError,
+    },
+    /// See [`DsiProgramError`].
+    #[snafu(transparent)]
+    DsiProgram {
+        /// Source error.
+        source: DsiProgramError,
     },
 }
 
@@ -544,9 +604,6 @@ pub struct DsiProgramBuildConfig {
     pub offsets: DsiProgramOffsets,
     /// Whether this module is compressed in the ROM.
     pub compressed: bool,
-    /// Build info for this module.
-    #[serde(flatten)]
-    pub build_info: DsiBuildInfo,
 }
 
 impl<'a> Rom<'a> {
@@ -585,15 +642,26 @@ impl<'a> Rom<'a> {
         // --------------------- Load autoloads ---------------------
         let mut autoloads = vec![];
 
-        let itcm = read_file(path.join(&config.itcm.bin))?;
-        let itcm_info = serde_saphyr::from_reader(open_file(path.join(&config.itcm.config))?)?;
-        let itcm = Autoload::new(itcm, itcm_info)?;
-        autoloads.push(itcm);
+        if let Some(main_autoload_config) = &config.main_autoload {
+            let main_autoload = read_file(path.join(&main_autoload_config.bin))?;
+            let main_autoload_info = serde_saphyr::from_reader(open_file(path.join(&main_autoload_config.config))?)?;
+            let main_autoload = Autoload::new(main_autoload, main_autoload_info)?;
+            autoloads.push(main_autoload);
+        }
 
-        let dtcm = read_file(path.join(&config.dtcm.bin))?;
-        let dtcm_info = serde_saphyr::from_reader(open_file(path.join(&config.dtcm.config))?)?;
-        let dtcm = Autoload::new(dtcm, dtcm_info)?;
-        autoloads.push(dtcm);
+        if let Some(itcm_config) = &config.itcm {
+            let itcm = read_file(path.join(&itcm_config.bin))?;
+            let itcm_info = serde_saphyr::from_reader(open_file(path.join(&itcm_config.config))?)?;
+            let itcm = Autoload::new(itcm, itcm_info)?;
+            autoloads.push(itcm);
+        }
+
+        if let Some(dtcm_config) = &config.dtcm {
+            let dtcm = read_file(path.join(&dtcm_config.bin))?;
+            let dtcm_info = serde_saphyr::from_reader(open_file(path.join(&dtcm_config.config))?)?;
+            let dtcm = Autoload::new(dtcm, dtcm_info)?;
+            autoloads.push(dtcm);
+        }
 
         for unknown_autoload in &config.unknown_autoloads {
             let autoload = read_file(path.join(&unknown_autoload.files.bin))?;
@@ -620,7 +688,7 @@ impl<'a> Rom<'a> {
         };
 
         // --------------------- Build ARM9 program ---------------------
-        let mut arm9 = Arm9::with_autoloads(arm9, &autoloads, arm9_build_config.offsets, Arm9WithTcmsOptions {
+        let mut arm9 = Arm9::with_autoloads(arm9, &autoloads, arm9_build_config.offsets, Arm9WithAutoloadsOptions {
             originally_compressed: arm9_build_config.compressed,
             originally_encrypted: arm9_build_config.encrypted,
             dsprot_state: arm9_build_config.dsprot_state,
@@ -672,46 +740,87 @@ impl<'a> Rom<'a> {
         // --------------------- Load files ---------------------
         #[allow(clippy::arithmetic_side_effects)] // overlay count is far from usize::MAX
         let num_overlays = arm9_overlays.overlays().len() + arm7_overlays.overlays().len();
-        let (files, path_order) = if options.load_files {
+        let (files, path_order) = if options.load_files
+            && let Some(files_config) = &config.files
+        {
             log::info!("Loading ROM assets");
-            let files = FileSystem::load(path.join(&config.files_dir), num_overlays)?;
+            let files = FileSystem::load(path.join(&files_config.files_dir), num_overlays)?;
             let path_order =
-                read_to_string(path.join(&config.path_order))?.trim().lines().map(|l| l.to_string()).collect::<Vec<_>>();
+                read_to_string(path.join(&files_config.path_order))?.trim().lines().map(|l| l.to_string()).collect::<Vec<_>>();
             (files, path_order)
         } else {
             (FileSystem::new(num_overlays), vec![])
         };
 
         let dsi = if let Some(dsi_config) = &config.dsi {
+            // --------------------- Load ARM9i autoloads ---------------------
+            let mut arm9i_autoloads = vec![];
+
+            if let Some(arm9i_main_config) = &dsi_config.arm9i_main {
+                let arm9i_main = read_file(path.join(&arm9i_main_config.bin))?;
+                let arm9i_main_info = serde_saphyr::from_reader(open_file(path.join(&arm9i_main_config.config))?)?;
+                arm9i_autoloads.push(DsiAutoload::new(arm9i_main, arm9i_main_info)?);
+            }
+
+            arm9i_autoloads.sort_by_key(|autoload| autoload.kind());
+
             // --------------------- Load ARM9i program ---------------------
             let arm9i = read_file(path.join(&dsi_config.arm9i_bin))?;
             let arm9i_build_config: DsiProgramBuildConfig =
                 serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm9i_config))?)?;
-            let mut arm9i = DsiProgram::with_options(arm9i, arm9i_build_config.offsets, DsiProgramOptions {
-                originally_compressed: arm9i_build_config.compressed,
-            });
-            arm9i_build_config.build_info.assign_to_raw(arm9i.build_info_mut(&mut arm9)?);
+            let mut arm9i = DsiProgram::with_autoloads(
+                arm9i,
+                &mut arm9,
+                &arm9i_autoloads,
+                arm9i_build_config.offsets,
+                DsiProgramOptions { originally_compressed: arm9i_build_config.compressed },
+            )?;
             if arm9i_build_config.compressed && options.compress {
                 log::info!("Compressing ARM9i program");
                 arm9i.compress(&mut arm9)?;
             }
 
+            // --------------------- Load ARM7i autoloads ---------------------
+            let mut arm7i_autoloads = vec![];
+
+            if let Some(arm7i_main_config) = &dsi_config.arm7i_main {
+                let arm7i_main = read_file(path.join(&arm7i_main_config.bin))?;
+                let arm7i_main_info = serde_saphyr::from_reader(open_file(path.join(&arm7i_main_config.config))?)?;
+                arm7i_autoloads.push(DsiAutoload::new(arm7i_main, arm7i_main_info)?);
+            }
+
+            if let Some(arm7i_swram_config) = &dsi_config.arm7i_swram {
+                let arm7i_swram = read_file(path.join(&arm7i_swram_config.bin))?;
+                let arm7i_swram_info = serde_saphyr::from_reader(open_file(path.join(&arm7i_swram_config.config))?)?;
+                arm7i_autoloads.push(DsiAutoload::new(arm7i_swram, arm7i_swram_info)?);
+            }
+
+            arm7i_autoloads.sort_by_key(|autoload| autoload.kind());
+
             // --------------------- Load ARM7i program ---------------------
             let arm7i = read_file(path.join(&dsi_config.arm7i_bin))?;
             let arm7i_build_config: DsiProgramBuildConfig =
                 serde_saphyr::from_reader(open_file(path.join(&dsi_config.arm7i_config))?)?;
-            let mut arm7i = DsiProgram::with_options(arm7i, arm7i_build_config.offsets, DsiProgramOptions {
-                originally_compressed: arm7i_build_config.compressed,
-            });
+            let mut arm7i = DsiProgram::with_autoloads(
+                arm7i,
+                &mut arm7,
+                &arm7i_autoloads,
+                arm7i_build_config.offsets,
+                DsiProgramOptions { originally_compressed: arm7i_build_config.compressed },
+            )?;
             if arm7i_build_config.compressed && options.compress {
                 log::info!("Compressing ARM7i program");
                 arm7i.compress(&mut arm7)?;
             }
 
             // --------------------- Load DSi region padding ---------------------
-            let region_padding = read_file(path.join(&dsi_config.region_padding))?;
+            let region_padding = if let Some(region_padding_path) = &dsi_config.region_padding {
+                Some(read_file(path.join(region_padding_path))?.into_boxed_slice())
+            } else {
+                None
+            };
 
-            Some(DsiArea { arm9i, arm7i, region_padding: region_padding.into_boxed_slice() })
+            Some(DsiArea { arm9i, arm7i, region_padding })
         } else {
             None
         };
@@ -848,13 +957,26 @@ impl<'a> Rom<'a> {
                 log::info!("Decompressing ARM9i program");
                 plain_arm9i.decompress(&mut plain_arm9)?;
             }
-            create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(plain_arm9i.full_data())?;
-            let arm9i_build_config = DsiProgramBuildConfig {
-                offsets: *plain_arm9i.offsets(),
-                compressed: dsi.arm9i.is_compressed(&self.arm9)?,
-                build_info: (*dsi.arm9i.build_info(&self.arm9)?).into(),
-            };
+            create_file_and_dirs(path.join(&config.arm9i_bin))?.write_all(plain_arm9i.code(&plain_arm9)?)?;
+            let arm9i_build_config =
+                DsiProgramBuildConfig { offsets: *plain_arm9i.offsets(), compressed: dsi.arm9i.is_compressed(&self.arm9)? };
             serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm9i_config))?, &arm9i_build_config)?;
+
+            // --------------------- Save ARM9i autoloads ---------------------
+            for autoload in plain_arm9i.autoloads(&plain_arm9)? {
+                let kind = autoload.kind();
+                let (bin_path, config_path) = match kind {
+                    raw::Arm9iAutoloadKind::Main => {
+                        if let Some(arm9i_main) = &config.arm9i_main {
+                            (path.join(&arm9i_main.bin), path.join(&arm9i_main.config))
+                        } else {
+                            return Arm9iAutoloadNotFoundSnafu { kind }.fail();
+                        }
+                    }
+                };
+                create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
+                serde_saphyr::to_io_writer(&mut create_file_and_dirs(config_path)?, autoload.info())?;
+            }
         }
 
         // --------------------- Save ARM9 program ---------------------
@@ -895,16 +1017,36 @@ impl<'a> Rom<'a> {
 
         // --------------------- Save autoloads ---------------------
         for autoload in plain_arm9.autoloads()?.iter() {
-            let (bin_path, config_path) = match autoload.kind() {
-                raw::AutoloadKind::Itcm => (path.join(&self.config.itcm.bin), path.join(&self.config.itcm.config)),
-                raw::AutoloadKind::Dtcm => (path.join(&self.config.dtcm.bin), path.join(&self.config.dtcm.config)),
+            let kind = autoload.kind();
+            let (bin_path, config_path) = match kind {
+                raw::AutoloadKind::Main => {
+                    if let Some(main) = &self.config.main_autoload {
+                        (path.join(&main.bin), path.join(&main.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
+                raw::AutoloadKind::Itcm => {
+                    if let Some(itcm) = &self.config.itcm {
+                        (path.join(&itcm.bin), path.join(&itcm.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
+                raw::AutoloadKind::Dtcm => {
+                    if let Some(dtcm) = &self.config.dtcm {
+                        (path.join(&dtcm.bin), path.join(&dtcm.config))
+                    } else {
+                        return AutoloadNotFoundSnafu { kind }.fail();
+                    }
+                }
                 raw::AutoloadKind::Unknown(index) => {
                     let unknown_autoload = self
                         .config
                         .unknown_autoloads
                         .iter()
                         .find(|autoload| autoload.index == index)
-                        .ok_or_else(|| AutoloadNotFoundSnafu { index }.build())?;
+                        .ok_or_else(|| AutoloadNotFoundSnafu { kind }.build())?;
                     (path.join(&unknown_autoload.files.bin), path.join(&unknown_autoload.files.config))
                 }
             };
@@ -925,13 +1067,33 @@ impl<'a> Rom<'a> {
                 log::info!("Decompressing ARM7i program");
                 plain_arm7i.decompress(&mut plain_arm7)?;
             }
-            create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(plain_arm7i.full_data())?;
-            let arm7i_build_config = DsiProgramBuildConfig {
-                offsets: *plain_arm7i.offsets(),
-                compressed: dsi.arm7i.is_compressed(&self.arm7)?,
-                build_info: (*dsi.arm7i.build_info(&self.arm7)?).into(),
-            };
+            create_file_and_dirs(path.join(&config.arm7i_bin))?.write_all(plain_arm7i.code(&plain_arm7)?)?;
+            let arm7i_build_config =
+                DsiProgramBuildConfig { offsets: *plain_arm7i.offsets(), compressed: dsi.arm7i.is_compressed(&self.arm7)? };
             serde_saphyr::to_io_writer(&mut create_file_and_dirs(path.join(&config.arm7i_config))?, &arm7i_build_config)?;
+
+            // --------------------- Save ARM7i autoloads ---------------------
+            for autoload in plain_arm7i.autoloads(&plain_arm7)? {
+                let kind = autoload.kind();
+                let (bin_path, config_path) = match kind {
+                    raw::Arm7iAutoloadKind::Main => {
+                        if let Some(arm7i_main) = &config.arm7i_main {
+                            (path.join(&arm7i_main.bin), path.join(&arm7i_main.config))
+                        } else {
+                            return Arm7iAutoloadNotFoundSnafu { kind }.fail();
+                        }
+                    }
+                    raw::Arm7iAutoloadKind::Swram => {
+                        if let Some(arm7i_swram) = &config.arm7i_swram {
+                            (path.join(&arm7i_swram.bin), path.join(&arm7i_swram.config))
+                        } else {
+                            return Arm7iAutoloadNotFoundSnafu { kind }.fail();
+                        }
+                    }
+                };
+                create_file_and_dirs(bin_path)?.write_all(autoload.code())?;
+                serde_saphyr::to_io_writer(&mut create_file_and_dirs(config_path)?, autoload.info())?;
+            }
         }
 
         // --------------------- Save ARM7 program ---------------------
@@ -954,25 +1116,28 @@ impl<'a> Rom<'a> {
         }
 
         // --------------------- Save files ---------------------
-        {
+        if let Some(files_config) = &self.config.files {
             log::info!("Saving ROM assets");
-            let files_path = path.join(&self.config.files_dir);
+            let files_path = path.join(&files_config.files_dir);
             self.files.traverse_files(["/"], |file, path| -> Result<(), RomSaveError> {
                 let path = files_path.join(path);
                 create_dir_all(&path)?;
                 create_file(path.join(file.name()))?.write_all(file.contents())?;
                 Ok(())
             })?;
-        }
-        let mut path_order_file = create_file_and_dirs(path.join(&self.config.path_order))?;
-        for path in &self.path_order {
-            path_order_file.write_all(path.as_bytes())?;
-            path_order_file.write_all("\n".as_bytes())?;
+            let mut path_order_file = create_file_and_dirs(path.join(&files_config.path_order))?;
+            for path in &self.path_order {
+                path_order_file.write_all(path.as_bytes())?;
+                path_order_file.write_all("\n".as_bytes())?;
+            }
         }
 
         // --------------------- Save DSi region padding ---------------------
-        if let Some((dsi, config)) = dsi {
-            create_file_and_dirs(path.join(&config.region_padding))?.write_all(&dsi.region_padding)?;
+        if let Some((dsi, config)) = dsi
+            && let Some(region_padding) = &dsi.region_padding
+            && let Some(region_padding_path) = &config.region_padding
+        {
+            create_file_and_dirs(path.join(region_padding_path))?.write_all(region_padding)?;
         }
 
         // --------------------- Save multiboot signature ---------------------
@@ -1056,6 +1221,9 @@ impl<'a> Rom<'a> {
         let arm7_overlays = OverlayTable::parse_arm7(arm7_overlays, rom)?;
 
         let autoloads = decompressed_arm9.autoloads()?;
+        let main_autoload_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Main);
+        let itcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Itcm);
+        let dtcm_exists = autoloads.iter().any(|autoload| autoload.kind() == AutoloadKind::Dtcm);
         let unknown_autoloads = autoloads
             .iter()
             .filter_map(|autoload| {
@@ -1117,9 +1285,11 @@ impl<'a> Rom<'a> {
             arm9_config: "arm9/arm9.yaml".into(),
             arm7_bin: "arm7/arm7.bin".into(),
             arm7_config: "arm7/arm7.yaml".into(),
-            itcm: RomConfigAutoload { bin: "arm9/itcm.bin".into(), config: "arm9/itcm.yaml".into() },
+            main_autoload: main_autoload_exists
+                .then(|| RomConfigAutoload { bin: "arm9/main_autoload.bin".into(), config: "arm9/main_autoload.yaml".into() }),
+            itcm: itcm_exists.then(|| RomConfigAutoload { bin: "arm9/itcm.bin".into(), config: "arm9/itcm.yaml".into() }),
+            dtcm: dtcm_exists.then(|| RomConfigAutoload { bin: "arm9/dtcm.bin".into(), config: "arm9/dtcm.yaml".into() }),
             unknown_autoloads,
-            dtcm: RomConfigAutoload { bin: "arm9/dtcm.bin".into(), config: "arm9/dtcm.yaml".into() },
             arm9_overlays: if arm9_overlays.is_empty() {
                 None
             } else {
@@ -1131,8 +1301,9 @@ impl<'a> Rom<'a> {
                 Some("arm7_overlays/overlays.yaml".into())
             },
             banner: "banner/banner.yaml".into(),
-            files_dir: "files/".into(),
-            path_order: "path_order.txt".into(),
+            files: file_root
+                .contains_assets()
+                .then(|| FilesConfig { files_dir: "files/".into(), path_order: "path_order.txt".into() }),
             multiboot_signature: if multiboot_signature.is_none() {
                 None
             } else {
@@ -1168,15 +1339,36 @@ impl<'a> Rom<'a> {
         arm9i.apply_modcrypt(header);
         arm7i.apply_modcrypt(header);
 
+        let arm9 = rom.arm9()?;
+        let mut decompressed_arm9i = arm9i.clone();
+        decompressed_arm9i.decompress_direct(&arm9)?;
+        let arm9i_build_info = decompressed_arm9i.build_info(&arm9)?;
+        let arm9i_autoloads = decompressed_arm9i.autoloads_direct(arm9i_build_info)?;
+        let arm9i_main_exists = arm9i_autoloads.iter().any(|autoload| autoload.kind() == Arm9iAutoloadKind::Main);
+
+        let arm7 = rom.arm7()?;
+        let mut decompressed_arm7i = arm7i.clone();
+        decompressed_arm7i.decompress_direct(&arm7)?;
+        let arm7i_build_info = decompressed_arm7i.build_info(&arm7)?;
+        let arm7i_autoloads = decompressed_arm7i.autoloads_direct(arm7i_build_info)?;
+        let arm7i_swram_exists = arm7i_autoloads.iter().any(|autoload| autoload.kind() == Arm7iAutoloadKind::Swram);
+        let arm7i_main_exists = arm7i_autoloads.iter().any(|autoload| autoload.kind() == Arm7iAutoloadKind::Main);
+
         // Everything between the end of the DS region and the ARM9i program is dummy data
-        let region_padding = rom.region_padding()?.to_vec().into_boxed_slice();
+        let region_padding = rom.region_padding()?.map(|region_padding| region_padding.to_vec().into_boxed_slice());
 
         let config = RomConfigDsi {
             arm9i_bin: "dsi/arm9i.bin".into(),
             arm9i_config: "dsi/arm9i.yaml".into(),
+            arm9i_main: arm9i_main_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm9i_main.bin".into(), config: "dsi/arm9i_main.yaml".into() }),
             arm7i_bin: "dsi/arm7i.bin".into(),
             arm7i_config: "dsi/arm7i.yaml".into(),
-            region_padding: "dsi/region_padding.bin".into(),
+            arm7i_main: arm7i_main_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_main.bin".into(), config: "dsi/arm7i_main.yaml".into() }),
+            arm7i_swram: arm7i_swram_exists
+                .then(|| RomConfigDsiAutoload { bin: "dsi/arm7i_swram.bin".into(), config: "dsi/arm7i_swram.yaml".into() }),
+            region_padding: region_padding.is_some().then(|| "dsi/region_padding.bin".into()),
             alignment: rom.dsi_alignments()?,
             padding: rom.dsi_padding_values()?,
         };
@@ -1233,8 +1425,9 @@ impl<'a> Rom<'a> {
             writer.copy(raw_table.as_bytes())?;
 
             // --------------------- Write ARM9 overlays ---------------------
+            // Overlays in the DSi area are written later, see `Self::build_dsi_area`
             #[allow(clippy::indexing_slicing)] // file_allocs covers every overlay's file ID
-            for overlay in self.arm9_overlay_table.overlays() {
+            for overlay in self.arm9_overlay_table.overlays().iter().filter(|overlay| !self.is_in_dsi_area(overlay)) {
                 writer.align(self.config.padding.arm9_overlays, self.config.alignment.arm9_overlay)?;
                 let start = writer.position();
                 let end = start
@@ -1332,13 +1525,43 @@ impl<'a> Rom<'a> {
         let ntr_region_end = writer.position();
         writer.set_position(fat_offset)?;
         writer.copy(bytemuck::cast_slice(&file_allocs))?;
-
-        // --------------------- Write DSi area ---------------------
         writer.set_position(ntr_region_end)?;
-        context.dsi = self.build_dsi_area(&mut writer, &mut context, key, &banner, arm9_offset)?;
+
+        if self.header.version() >= HeaderVersion::Dsi {
+            // --------------------- ARM9/ARM7 SHA1-HMACs ---------------------
+            let Some(hmac_sha1) = &self.hmac_sha1 else {
+                return DsiHmacSha1KeyNeededSnafu {}.fail();
+            };
+            let Some(key) = key else {
+                return DsiBlowfishKeyNeededSnafu {}.fail();
+            };
+
+            // The ARM9 hashes cover the secure area encrypted, which is not how every dump stores it.
+            let gamecode = self.header.original.gamecode;
+            let encrypted_secure_area = match self.arm9.encrypted_secure_area(key, gamecode.to_le_u32()) {
+                Ok(secure_area) => Some(secure_area),
+                Err(Arm9Error::DataTooSmall { .. }) => None,
+                Err(e) => Err(e)?,
+            };
+            let sha1_hmac_arm9_with_secure_area = if let Some(encrypted_secure_area) = encrypted_secure_area {
+                let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
+                #[allow(clippy::indexing_slicing)] // secure area is present
+                arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[SECURE_AREA_SIZE..]);
+                hmac_sha1.compute(&arm9_with_secure_area)
+            } else {
+                hmac_sha1.compute(self.arm9.full_data())
+            };
+            let sha1_hmac_arm7 = hmac_sha1.compute(self.arm7.full_data());
+            context.dsi_header = Some(DsiHeaderBuildContext { sha1_hmac_arm9_with_secure_area, sha1_hmac_arm7 });
+
+            // --------------------- Write DSi area ---------------------
+            context.dsi = self.build_dsi_area(&mut writer, &mut context, &banner, arm9_offset, encrypted_secure_area)?;
+        }
 
         // --------------------- Write padding ---------------------
-        writer.align(self.config.padding.rom, padded_rom_size(writer.position())?)?;
+        if let Some(padding) = self.config.padding.rom {
+            writer.align(padding, padded_rom_size(writer.position())?)?;
+        }
 
         // --------------------- Update header ---------------------
         writer.set_position(header_offset)?;
@@ -1348,108 +1571,78 @@ impl<'a> Rom<'a> {
         Ok(raw::Rom::new(writer.into_vec()))
     }
 
+    fn is_in_dsi_area(&self, overlay: &Overlay) -> bool {
+        self.dsi.is_some() && overlay.info().in_dsi_area
+    }
+
     fn build_dsi_area(
         &self,
         writer: &mut ByteWriter,
         context: &mut BuildContext,
-        key: Option<&BlowfishKey>,
         banner: &raw::Banner<'_>,
         arm9_offset: u32,
+        encrypted_secure_area: Option<[u8; 0x4000]>,
     ) -> Result<Option<DsiBuildContext>, RomBuildError> {
         let (dsi, config, header_ds_post_dsi, header_dsi) =
             match (&self.dsi, &self.config.dsi, &self.header.ds_post_dsi, &self.header.dsi) {
                 (Some(dsi), Some(config), Some(header_ds_post_dsi), Some(header_dsi)) => {
                     (dsi, config, header_ds_post_dsi, header_dsi)
                 }
-                (None, None, _, None) => return Ok(None),
+                (None, None, _, _) => return Ok(None),
                 _ => return DsiIncompleteSnafu {}.fail(),
             };
         let Some(hmac_sha1) = &self.hmac_sha1 else {
             return DsiHmacSha1KeyNeededSnafu {}.fail();
         };
-        let Some(key) = key else {
-            return DsiBlowfishKeyNeededSnafu {}.fail();
-        };
 
         let params = header_dsi.digest;
         Digest::check_params(&params)?;
-        const HASH_SIZE: u32 = size_of::<HmacSha1Signature>() as u32;
 
         // --------------------- Align NTR region size ---------------------
         writer.align(config.padding.digest_sector_hashtable, params.sector_size)?;
         let sector_hashtable_offset = writer.position();
         let ntr_region_start = size_of::<raw::Header>() as u32;
-        // sector hashtable is always after NTR region, and sector_size is not zero
-        #[allow(clippy::arithmetic_side_effects)]
-        let ntr_sectors = (sector_hashtable_offset - ntr_region_start) / params.sector_size;
 
         // Where the DSi area starts decides how many sectors it contributes, which decides how big the digest tables are,
         // which decides where the DS area ends. Start from the boundary the original ROM used and push it out if the DS area
         // no longer fits below it.
-        let arm9i_len = dsi.arm9i.full_data().len() as u32;
-        let arm7i_len = dsi.arm7i.full_data().len() as u32;
-        let mut ds_rom_region_end = header_dsi.ds_rom_region_end;
-        let layout: DsiLayout = loop {
-            #[allow(clippy::arithmetic_side_effects)] // 16x20-bit multiplication fits in 64 bits
-            let region_start: u32 = (ds_rom_region_end as u64 * DSI_REGION_UNIT as u64)
-                .try_into()
-                .map_err(|_| OverflowError::new("DSi region start"))?;
-            let arm9i_offset =
-                region_start.checked_add(dsi.region_padding.len() as u32).ok_or_else(|| OverflowError::new("ARM9i offset"))?;
-            let arm9i_end = arm9i_offset.checked_add(arm9i_len).ok_or_else(|| OverflowError::new("ARM9i end"))?;
-            let arm7i_offset = align_up(arm9i_end, config.alignment.arm7i, "ARM7i offset")?;
-            let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
-            let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
-            // rom_size_dsi is always greater than arm9i_offset, and sector_size is not zero
-            #[allow(clippy::arithmetic_side_effects)]
-            let twl_sectors = (rom_size_dsi - arm9i_offset) / params.sector_size;
+        #[allow(clippy::arithmetic_side_effects)] // 16x20-bit multiplication fits in 64 bits
+        let region_start: u32 = (header_dsi.ds_rom_region_end as u64 * DSI_REGION_UNIT as u64)
+            .try_into()
+            .map_err(|_| OverflowError::new("DS region end"))?;
 
-            let num_sectors = ntr_sectors.checked_add(twl_sectors).ok_or_else(|| OverflowError::new("hash sector count"))?;
-            let num_blocks = num_sectors.div_ceil(params.block_sector_count);
-            let block_hash_size =
-                params.block_sector_count.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("digest block size"))?;
-            let sector_hashtable_size =
-                num_blocks.checked_mul(block_hash_size).ok_or_else(|| OverflowError::new("sector hashtable size"))?;
-            let sector_hashtable_end = sector_hashtable_offset
-                .checked_add(sector_hashtable_size)
-                .ok_or_else(|| OverflowError::new("sector hashtable end"))?;
-            let block_hashtable_offset =
-                align_up(sector_hashtable_end, config.alignment.digest_block_hashtable, "block hashtable offset")?;
-            let block_hashtable_size =
-                num_blocks.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("block hashtable size"))?;
-            let block_hashtable_end = block_hashtable_offset
-                .checked_add(block_hashtable_size)
-                .ok_or_else(|| OverflowError::new("block hashtable end"))?;
-            let rom_size_ds = align_up(block_hashtable_end, config.alignment.rom_size_ds, "DS ROM size")?;
+        let dsi_overlays =
+            self.arm9_overlay_table.overlays().iter().filter(|overlay| self.is_in_dsi_area(overlay)).collect::<Vec<_>>();
+        let overlay_alignment = self.config.alignment.arm9_overlay;
+        let calculate_layout = |region_start: u32| {
+            DsiLayout::calculate(config, &params, dsi, &dsi_overlays, overlay_alignment, region_start, sector_hashtable_offset)
+        };
 
-            if rom_size_ds <= region_start {
-                break DsiLayout {
-                    region_start,
-                    arm9i_offset,
-                    arm7i_offset,
-                    rom_size_ds,
-                    rom_size_dsi,
-                    sector_hashtable_size,
-                    block_hashtable_offset,
-                    block_hashtable_size,
-                };
-            }
-            let needed = rom_size_ds.div_ceil(DSI_REGION_UNIT) as u16;
+        let layout = calculate_layout(region_start)?;
+        let layout = if header_dsi.ds_rom_region_end == 0 {
+            // Some (all?) DSiWare titles do not set ds_rom_region_end
+            let after_ds = layout.rom_size_ds.checked_add(1).ok_or_else(|| OverflowError::new("DSi region start"))?;
+            let needed = align_up(after_ds, 0x400, "DSi region start")?;
+            calculate_layout(needed)?
+        } else if layout.rom_size_ds > region_start {
+            let needed = layout.rom_size_ds.next_multiple_of(DSI_REGION_UNIT);
             log::warn!(
-                "DS area no longer fits below the DSi area, moving the region end from {ds_rom_region_end:#x} to {needed:#x}"
+                "DS area no longer fits below the DSi area, moving the region end from {region_start:#x} to {needed:#x}"
             );
-            ds_rom_region_end = needed;
+            calculate_layout(needed)?
+        } else {
+            layout
         };
 
         // --------------------- Reserve the digest tables ---------------------
         // Their contents cover the DSi area written below, so they get filled in afterwards.
         writer.fill(0, layout.sector_hashtable_size as usize)?;
         writer.align(config.padding.digest_block_hashtable, config.alignment.digest_block_hashtable)?;
-        debug_assert_eq!(writer.position(), layout.block_hashtable_offset, "digest block hashtable landed off-layout");
+        let block_hashtable_offset = writer.position();
         writer.fill(0, layout.block_hashtable_size as usize)?;
         writer.align(config.padding.rom_size_ds, config.alignment.rom_size_ds)?;
-        debug_assert_eq!(writer.position(), layout.rom_size_ds, "DS area ended off-layout");
-        context.rom_size = Some(layout.rom_size_ds);
+        let rom_size_ds = writer.position();
+        context.rom_size = Some(rom_size_ds);
 
         // --------------------- Write the DSi area ---------------------
         // The DSi-exclusive programs go in decrypted, so that the digest below sees them the way the DSi does. Modcrypt is
@@ -1457,29 +1650,38 @@ impl<'a> Rom<'a> {
         #[allow(clippy::arithmetic_side_effects)] // region_start not reached yet
         let region_gap = layout.region_start - writer.position();
         writer.fill(config.padding.dsi_region, region_gap as usize)?;
-        writer.copy(&dsi.region_padding)?;
-        debug_assert_eq!(writer.position(), layout.arm9i_offset, "ARM9i landed off-layout");
+        if let Some(region_padding) = &dsi.region_padding {
+            writer.copy(region_padding)?;
+        }
+        let arm9i_offset = writer.position();
         writer.copy(dsi.arm9i.full_data())?;
+        let arm9i_len = dsi.arm9i.full_data().len() as u32;
+        writer.fill(config.padding.arm7i, MIN_ARM9I_SIZE.saturating_sub(arm9i_len) as usize)?;
+        #[allow(clippy::unwrap_used)] // context.fat_offset is always set before this function
+        let fat_offset = context.fat_offset.as_ref().unwrap().offset;
+        for overlay in &dsi_overlays {
+            writer.align(self.config.padding.arm9_overlays, overlay_alignment)?;
+            let start = writer.position();
+            writer.copy(overlay.full_data())?;
+            let file_alloc = FileAlloc { start, end: writer.position() };
+            // The FAT was written before the DSi area, so fill in the missing entry
+            #[allow(clippy::arithmetic_side_effects)] // the FAT covers every overlay's file ID
+            let file_alloc_offset = fat_offset + overlay.file_id() * size_of::<FileAlloc>() as u32;
+            writer.copy_to(bytemuck::bytes_of(&file_alloc), file_alloc_offset)?;
+        }
         writer.align(config.padding.arm7i, config.alignment.arm7i)?;
-        debug_assert_eq!(writer.position(), layout.arm7i_offset, "ARM7i landed off-layout");
+        let arm7i_offset = writer.position();
         writer.copy(dsi.arm7i.full_data())?;
         #[allow(clippy::arithmetic_side_effects)] // rom_size_dsi not reached yet
         let dsi_gap = layout.rom_size_dsi - writer.position();
         writer.fill(config.padding.rom_size_dsi, dsi_gap as usize)?;
 
-        // --------------------- Content SHA1-HMACs ---------------------
-        // The ARM9 hashes cover the secure area encrypted, which is not how every dump stores it.
-        let gamecode = self.header.original.gamecode;
-        let encrypted_secure_area = self.arm9.encrypted_secure_area(key, gamecode.to_le_u32())?;
-        let secure_area_size = encrypted_secure_area.len();
-        let mut arm9_with_secure_area = encrypted_secure_area.to_vec();
-        #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-        arm9_with_secure_area.extend_from_slice(&self.arm9.full_data()[secure_area_size..]);
+        let arm7i_len = dsi.arm7i.full_data().len() as u32;
 
-        let sha1_hmac_arm9_with_secure_area = hmac_sha1.compute(&arm9_with_secure_area);
+        // --------------------- Content SHA1-HMACs ---------------------
         #[allow(clippy::indexing_slicing)] // ARM9 always has a secure area
-        let sha1_hmac_arm9 = hmac_sha1.compute(&arm9_with_secure_area[secure_area_size..]);
-        let sha1_hmac_arm7 = hmac_sha1.compute(self.arm7.full_data());
+        let sha1_hmac_arm9 =
+            header_dsi.has_sha1_hmac_arm9.then(|| hmac_sha1.compute(&self.arm9.full_data()[SECURE_AREA_SIZE..]));
         let sha1_hmac_banner = hmac_sha1.compute(banner.full_data());
         let sha1_hmac_arm9i = hmac_sha1.compute(dsi.arm9i.full_data());
         let sha1_hmac_arm7i = hmac_sha1.compute(dsi.arm7i.full_data());
@@ -1487,47 +1689,69 @@ impl<'a> Rom<'a> {
         // --------------------- Digest tables ---------------------
         // Swap the encrypted secure area in, hash the ROM as the DSi expects to see it, then put the ROM back.
         #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // secure area is always written at this point
-        let original_secure_area = writer.data()[arm9_offset as usize..arm9_offset as usize + secure_area_size].to_vec();
-        writer.copy_to(&encrypted_secure_area, arm9_offset)?;
+        let original_secure_area = writer.data()[arm9_offset as usize..arm9_offset as usize + SECURE_AREA_SIZE].to_vec();
+        if let Some(encrypted_secure_area) = encrypted_secure_area {
+            writer.copy_to(&encrypted_secure_area, arm9_offset)?;
+        }
         let digest = Digest::compute(
             hmac_sha1,
             &params,
             writer.data(),
             ntr_region_start..sector_hashtable_offset,
-            layout.arm9i_offset..layout.rom_size_dsi,
+            arm9i_offset..layout.rom_size_dsi,
         )?;
-        writer.copy_to(&original_secure_area, arm9_offset)?;
+        if encrypted_secure_area.is_some() {
+            writer.copy_to(&original_secure_area, arm9_offset)?;
+        }
 
         // --------------------- Modcrypt ---------------------
         let mut modcrypt_area_1 = TableOffset::default();
         let mut modcrypt_area_2 = TableOffset::default();
-        if dsi.arm9i.is_modcrypted() || dsi.arm7i.is_modcrypted() {
+        if header_dsi.arm9_modcrypted || dsi.arm9i.is_modcrypted() || dsi.arm7i.is_modcrypted() {
+            let gamecode = self.header.original.gamecode;
             let modcrypt = if header_dsi.dsi_flags.modcrypt_debug_key() || header_ds_post_dsi.dsi_flags_2.developer_app() {
                 let key = self.header.build_modcrypt_debug_key()?;
                 Modcrypt::debug(&key)
             } else {
                 Modcrypt::retail(gamecode.0, &sha1_hmac_arm9i)
             };
-            modcrypt_area_1 = encrypt_dsi_program(
-                writer,
-                &modcrypt,
-                &dsi.arm9i,
-                layout.arm9i_offset,
-                &sha1_hmac_arm9_with_secure_area,
-                "ARM9i",
-            )?;
+            #[allow(clippy::unwrap_used)] // context.dsi_header is always set before this function
+            let header_context = context.dsi_header.as_ref().unwrap();
+            modcrypt_area_1 = if header_dsi.arm9_modcrypted {
+                // The first Modcrypt area covers the ARM9 program instead of the ARM9i program
+                let size = self.arm9.full_data().len();
+                let start = arm9_offset as usize;
+                let counter = Modcrypt::counter(&header_context.sha1_hmac_arm9_with_secure_area);
+                #[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // ARM9 is always written at this point
+                modcrypt.apply(counter, &mut writer.data_mut()[start..start + size]);
+                TableOffset { offset: arm9_offset, size: align_up(size as u32, 16, "ARM9 modcrypt area")? }
+            } else {
+                encrypt_dsi_program(
+                    writer,
+                    &modcrypt,
+                    &dsi.arm9i,
+                    arm9i_offset,
+                    &header_context.sha1_hmac_arm9_with_secure_area,
+                    "ARM9i",
+                )?
+            };
             modcrypt_area_2 =
-                encrypt_dsi_program(writer, &modcrypt, &dsi.arm7i, layout.arm7i_offset, &sha1_hmac_arm7, "ARM7i")?;
+                encrypt_dsi_program(writer, &modcrypt, &dsi.arm7i, arm7i_offset, &header_context.sha1_hmac_arm7, "ARM7i")?;
         }
 
         // --------------------- Fill in the digest tables ---------------------
         let rom_end = writer.position();
         writer.set_position(sector_hashtable_offset)?;
         writer.copy(digest.sector_hashtable())?;
-        writer.set_position(layout.block_hashtable_offset)?;
+        writer.set_position(block_hashtable_offset)?;
         writer.copy(digest.block_hashtable())?;
         writer.set_position(rom_end)?;
 
+        let ds_rom_region_end = if header_dsi.ds_rom_region_end > 0 {
+            region_start.div_ceil(DSI_REGION_UNIT) as u16
+        } else {
+            0
+        };
         #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
         let region_end_delta = ds_rom_region_end - header_dsi.ds_rom_region_end;
         let dsi_rom_region_end = header_dsi
@@ -1536,13 +1760,13 @@ impl<'a> Rom<'a> {
             .ok_or_else(|| OverflowError::new("DSi ROM region end"))?;
         Ok(Some(DsiBuildContext {
             arm9i: ProgramOffset {
-                offset: layout.arm9i_offset,
+                offset: arm9i_offset,
                 entry: dsi.arm9i.offsets().entry_function,
                 base_addr: dsi.arm9i.offsets().base_address,
                 size: arm9i_len,
             },
             arm7i: ProgramOffset {
-                offset: layout.arm7i_offset,
+                offset: arm7i_offset,
                 entry: dsi.arm7i.offsets().entry_function,
                 base_addr: dsi.arm7i.offsets().base_address,
                 size: arm7i_len,
@@ -1554,16 +1778,13 @@ impl<'a> Rom<'a> {
             #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
             digest_ds_area: TableOffset { offset: ntr_region_start, size: sector_hashtable_offset - ntr_region_start },
             #[allow(clippy::arithmetic_side_effects)] // always a non-negative result
-            digest_dsi_area: TableOffset { offset: layout.arm9i_offset, size: layout.rom_size_dsi - layout.arm9i_offset },
+            digest_dsi_area: TableOffset { offset: arm9i_offset, size: layout.rom_size_dsi - arm9i_offset },
             digest_sector_hashtable: TableOffset { offset: sector_hashtable_offset, size: layout.sector_hashtable_size },
-            digest_block_hashtable: TableOffset { offset: layout.block_hashtable_offset, size: layout.block_hashtable_size },
+            digest_block_hashtable: TableOffset { offset: block_hashtable_offset, size: layout.block_hashtable_size },
             rom_size_dsi: layout.rom_size_dsi,
-            banner_size: banner.full_data().len() as u32,
             ds_rom_region_end,
             dsi_rom_region_end,
-            sha1_hmac_arm9_with_secure_area,
             sha1_hmac_arm9,
-            sha1_hmac_arm7,
             sha1_hmac_digest: digest.master().hash,
             sha1_hmac_banner,
             sha1_hmac_arm9i,
@@ -1687,6 +1908,21 @@ impl<'a> Rom<'a> {
     pub fn header_padding(&self) -> Option<&HeaderPadding> {
         self.header_padding.as_ref()
     }
+
+    /// Returns a reference to the banner of this [`Rom`].
+    pub fn banner(&self) -> &Banner {
+        &self.banner
+    }
+
+    /// Returns the [`HmacSha1`] of this [`Rom`].
+    pub fn hmac_sha1(&self) -> Option<&HmacSha1> {
+        self.hmac_sha1.as_ref()
+    }
+
+    /// Sets the [`HmacSha1`] of this [`Rom`].
+    pub fn set_hmac_sha1(&mut self, hmac_sha1: Option<HmacSha1>) {
+        self.hmac_sha1 = hmac_sha1;
+    }
 }
 
 /// Build context, generated during [`Rom::build`] and later passed to [`Header::build`] to fill in the header.
@@ -1722,6 +1958,8 @@ pub struct BuildContext<'a> {
     pub rom_size: Option<u32>,
     /// Values computed while building the DSi area, absent for DS-only ROMs.
     pub dsi: Option<DsiBuildContext>,
+    /// Values computed for DSi titles with or without a DSi area.
+    pub dsi_header: Option<DsiHeaderBuildContext>,
 }
 
 /// Everything in the ROM header that describes the DSi area.
@@ -1749,18 +1987,12 @@ pub struct DsiBuildContext {
     pub digest_block_hashtable: TableOffset,
     /// Total ROM size including the DSi area.
     pub rom_size_dsi: u32,
-    /// Banner size.
-    pub banner_size: u32,
     /// DS ROM region end in multiples of 0x80000.
     pub ds_rom_region_end: u16,
     /// DSi ROM region end in multiples of 0x80000.
     pub dsi_rom_region_end: u16,
-    /// SHA1-HMAC of the ARM9 program including its encrypted secure area.
-    pub sha1_hmac_arm9_with_secure_area: [u8; 0x14],
     /// SHA1-HMAC of the ARM9 program excluding its secure area.
-    pub sha1_hmac_arm9: [u8; 0x14],
-    /// SHA1-HMAC of the ARM7 program.
-    pub sha1_hmac_arm7: [u8; 0x14],
+    pub sha1_hmac_arm9: Option<[u8; 0x14]>,
     /// SHA1-HMAC of the digest block hashtable.
     pub sha1_hmac_digest: [u8; 0x14],
     /// SHA1-HMAC of the banner.
@@ -1769,6 +2001,15 @@ pub struct DsiBuildContext {
     pub sha1_hmac_arm9i: [u8; 0x14],
     /// SHA1-HMAC of the decrypted ARM7i program.
     pub sha1_hmac_arm7i: [u8; 0x14],
+}
+
+/// Everything in the ROM header that is computed for a DSi title with or without a DSi area.
+#[derive(Default, Clone, Copy)]
+pub struct DsiHeaderBuildContext {
+    /// SHA1-HMAC of the ARM9 program including its encrypted secure area.
+    pub sha1_hmac_arm9_with_secure_area: [u8; 0x14],
+    /// SHA1-HMAC of the ARM7 program.
+    pub sha1_hmac_arm7: [u8; 0x14],
 }
 
 /// Options for [`Rom::load`].
@@ -1804,16 +2045,79 @@ impl Default for RomLoadOptions<'_> {
     }
 }
 
+/// Minimum space reserved for the ARM9i program in the ROM. Smaller programs are padded to this size.
+const MIN_ARM9I_SIZE: u32 = 0x4000;
+
 /// Offsets worked out while laying out the DSi area, see [`Rom::build_dsi_area`].
 struct DsiLayout {
     region_start: u32,
-    arm9i_offset: u32,
-    arm7i_offset: u32,
     rom_size_ds: u32,
     rom_size_dsi: u32,
     sector_hashtable_size: u32,
-    block_hashtable_offset: u32,
     block_hashtable_size: u32,
+}
+
+impl DsiLayout {
+    fn calculate(
+        config: &RomConfigDsi,
+        params: &DigestParams,
+        dsi: &DsiArea<'_>,
+        overlays: &[&Overlay<'_>],
+        overlay_alignment: u32,
+        region_start: u32,
+        sector_hashtable_offset: u32,
+    ) -> Result<DsiLayout, RomBuildError> {
+        let arm9i_offset = if let Some(region_padding) = &dsi.region_padding {
+            region_start.checked_add(region_padding.len() as u32).ok_or_else(|| OverflowError::new("ARM9i offset"))?
+        } else {
+            region_start
+        };
+
+        let arm9i_len = dsi.arm9i.full_data().len() as u32;
+        let arm7i_len = dsi.arm7i.full_data().len() as u32;
+
+        let arm9i_end =
+            arm9i_offset.checked_add(arm9i_len.max(MIN_ARM9I_SIZE)).ok_or_else(|| OverflowError::new("ARM9i end"))?;
+        let mut overlays_end = arm9i_end;
+        for overlay in overlays {
+            overlays_end = align_up(overlays_end, overlay_alignment, "DSi area overlay offset")?
+                .checked_add(overlay.full_data().len() as u32)
+                .ok_or_else(|| OverflowError::new(format!("end of ARM9 overlay {}", overlay.id())))?;
+        }
+        let arm7i_offset = align_up(overlays_end, config.alignment.arm7i, "ARM7i offset")?;
+        let arm7i_end = arm7i_offset.checked_add(arm7i_len).ok_or_else(|| OverflowError::new("ARM7i end"))?;
+        let rom_size_dsi = align_up(arm7i_end, params.sector_size, "DSi ROM size")?;
+
+        let ntr_region_start = size_of::<raw::Header>() as u32;
+        // sector hashtable is always after NTR region, and sector_size is not zero
+        #[allow(clippy::arithmetic_side_effects)]
+        let ntr_sectors = (sector_hashtable_offset - ntr_region_start) / params.sector_size;
+
+        // rom_size_dsi is always greater than arm9i_offset, and sector_size is not zero
+        #[allow(clippy::arithmetic_side_effects)]
+        let twl_sectors = (rom_size_dsi - arm9i_offset) / params.sector_size;
+
+        let num_sectors = ntr_sectors.checked_add(twl_sectors).ok_or_else(|| OverflowError::new("hash sector count"))?;
+        let num_blocks = num_sectors.div_ceil(params.block_sector_count);
+        const HASH_SIZE: u32 = size_of::<HmacSha1Signature>() as u32;
+        let block_hash_size =
+            params.block_sector_count.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("digest block size"))?;
+        let sector_hashtable_size =
+            num_blocks.checked_mul(block_hash_size).ok_or_else(|| OverflowError::new("sector hashtable size"))?;
+        let sector_hashtable_end = sector_hashtable_offset
+            .checked_add(sector_hashtable_size)
+            .ok_or_else(|| OverflowError::new("sector hashtable end"))?;
+
+        let block_hashtable_offset =
+            align_up(sector_hashtable_end, config.alignment.digest_block_hashtable, "block hashtable offset")?;
+        let block_hashtable_size =
+            num_blocks.checked_mul(HASH_SIZE).ok_or_else(|| OverflowError::new("block hashtable size"))?;
+        let block_hashtable_end = block_hashtable_offset
+            .checked_add(block_hashtable_size)
+            .ok_or_else(|| OverflowError::new("block hashtable end"))?;
+        let rom_size_ds = align_up(block_hashtable_end, config.alignment.rom_size_ds, "DS ROM size")?;
+        Ok(DsiLayout { region_start, rom_size_ds, rom_size_dsi, sector_hashtable_size, block_hashtable_size })
+    }
 }
 
 fn encrypt_dsi_program<P: DsProgram>(
@@ -1840,16 +2144,25 @@ fn encrypt_dsi_program<P: DsProgram>(
 
 /// Returns the number of FAT entries needed to cover every file ID in the file system and every overlay's file ID, given
 /// the max file ID of the file system and the `(overlay ID, file ID)` pair of each overlay.
-fn fat_entry_count(max_file_id: u16, overlay_file_ids: impl IntoIterator<Item = (u16, u32)>) -> Result<usize, RomBuildError> {
+fn fat_entry_count(
+    max_file_id: Option<u16>,
+    overlay_file_ids: impl IntoIterator<Item = (u16, u32)>,
+) -> Result<usize, RomBuildError> {
     let mut max_file_id = max_file_id;
     for (overlay_id, file_id) in overlay_file_ids {
         let file_id = u16::try_from(file_id)
             .ok()
             .filter(|&id| FileSystem::is_file(id))
             .ok_or_else(|| InvalidOverlayFileIdSnafu { overlay_id, file_id }.build())?;
-        max_file_id = max_file_id.max(file_id);
+        if Some(file_id) > max_file_id {
+            max_file_id = Some(file_id);
+        }
     }
-    Ok(usize::from(max_file_id) + 1)
+    if let Some(max_file_id) = max_file_id {
+        Ok(usize::from(max_file_id) + 1)
+    } else {
+        Ok(0)
+    }
 }
 
 /// Returns the size of a ROM after padding it to a power of two, which is at least 128 kB.
@@ -1869,23 +2182,23 @@ mod tests {
 
     #[test]
     fn fat_entry_count_values() {
-        assert_eq!(fat_entry_count(0, []).unwrap(), 1);
-        assert_eq!(fat_entry_count(5, []).unwrap(), 6);
-        assert_eq!(fat_entry_count(5, [(0, 0), (1, 1)]).unwrap(), 6);
+        assert_eq!(fat_entry_count(Some(0), []).unwrap(), 1);
+        assert_eq!(fat_entry_count(Some(5), []).unwrap(), 6);
+        assert_eq!(fat_entry_count(Some(5), [(0, 0), (1, 1)]).unwrap(), 6);
         // Overlays without regular files
-        assert_eq!(fat_entry_count(0, [(0, 0), (1, 1), (2, 2)]).unwrap(), 3);
+        assert_eq!(fat_entry_count(Some(0), [(0, 0), (1, 1), (2, 2)]).unwrap(), 3);
         // Overlay file ID above the file system's max file ID
-        assert_eq!(fat_entry_count(5, [(0, 9)]).unwrap(), 10);
-        assert_eq!(fat_entry_count(0, [(0, 0xefff)]).unwrap(), 0xf000);
+        assert_eq!(fat_entry_count(Some(5), [(0, 9)]).unwrap(), 10);
+        assert_eq!(fat_entry_count(Some(0), [(0, 0xefff)]).unwrap(), 0xf000);
     }
 
     #[test]
     fn fat_entry_count_invalid_file_id_is_error() {
-        let result = fat_entry_count(0, [(0, 0), (1, 0xf000)]);
+        let result = fat_entry_count(Some(0), [(0, 0), (1, 0xf000)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 1, file_id: 0xf000, .. })));
-        let result = fat_entry_count(0, [(3, 0x10000)]);
+        let result = fat_entry_count(Some(0), [(3, 0x10000)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 3, file_id: 0x10000, .. })));
-        let result = fat_entry_count(0, [(4, u32::MAX)]);
+        let result = fat_entry_count(Some(0), [(4, u32::MAX)]);
         assert!(matches!(result, Err(RomBuildError::InvalidOverlayFileId { overlay_id: 4, file_id: u32::MAX, .. })));
     }
 

@@ -7,6 +7,7 @@ use super::{
     RawFatError, RawFntError, RawHeaderError, RawOverlayError,
 };
 use crate::{
+    crypto::modcrypt::Modcrypt,
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
     io::{FileError, open_file, write_file},
     rom::{
@@ -203,7 +204,7 @@ impl<'a> Rom<'a> {
         Header::borrow_from_slice(self.data.as_ref())
     }
 
-    /// Returns the ARM9 program of this [`Rom`].
+    /// Returns the ARM9 program of this [`Rom`]. If the ARM9 program is Modcrypted, it will be decrypted.
     ///
     /// # Errors
     ///
@@ -212,7 +213,15 @@ impl<'a> Rom<'a> {
         let header = self.header()?;
         let start = header.arm9.offset;
         let end = start.checked_add(header.arm9.size).ok_or_else(|| OverflowError::new("ARM9 end offset"))?;
-        let data = slice_data(&self.data, start..end, || "ARM9")?;
+        let mut data = Cow::Borrowed(slice_data(&self.data, start..end, || "ARM9")?);
+        if header.arm9_modcrypted()
+            && let Some(modcrypt) = header.modcrypt()
+        {
+            let size = (header.modcrypt_area_1.size as usize).min(data.len());
+            let counter = Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area);
+            #[allow(clippy::indexing_slicing)] // size is never higher than data.len()
+            modcrypt.apply(counter, &mut data.to_mut()[..size]);
+        }
 
         let footer = self.arm9_footer()?;
         let build_info_offset = if header.arm9_build_info_offset == 0 {
@@ -229,7 +238,7 @@ impl<'a> Rom<'a> {
         };
 
         let arm9 = Arm9::new(
-            Cow::Borrowed(data),
+            data,
             Arm9Offsets {
                 base_address: header.arm9.base_addr,
                 entry_function: header.arm9.entry,
@@ -483,7 +492,7 @@ impl<'a> Rom<'a> {
             fat: self.get_padding_value(header.file_allocs.offset, "FAT")?,
             banner: self.get_padding_value(header.banner_offset, "banner")?,
             file_image: self.file_image_padding_value()?,
-            rom: *self.data.last().unwrap_or(&DEFAULT_PADDING_VALUE),
+            rom: self.data.len().is_power_of_two().then(|| *self.data.last().unwrap_or(&DEFAULT_PADDING_VALUE)),
         })
     }
 
@@ -596,10 +605,10 @@ impl<'a> Rom<'a> {
 
         // Get the alignment of the current section, by looking at the address of the next section.
         fn get_alignment(next_section: u32) -> u32 {
-            if next_section.trailing_zeros() >= 9 {
-                0x200
-            } else {
-                DEFAULT_ALIGNMENT
+            match next_section.trailing_zeros() {
+                10.. => 0x400,
+                9 => 0x200,
+                _ => DEFAULT_ALIGNMENT,
             }
         }
 
@@ -689,6 +698,9 @@ impl<'a> Rom<'a> {
             0
         } else if modcrypt_area.offset == program.offset {
             modcrypt_area.size
+        } else if modcrypt_area.offset == header.arm9.offset {
+            // The area covers the ARM9 program instead, see `Self::arm9`
+            0
         } else {
             log::warn!(
                 "Modcrypt area at {:#x} does not start at the {name} program at {:#x}, leaving it encrypted",
@@ -742,10 +754,14 @@ impl<'a> Rom<'a> {
     /// # Errors
     ///
     /// See [`Self::header`] and [`Header::dsi_region_start`].
-    pub fn region_padding(&'a self) -> Result<&'a [u8], RawHeaderError> {
+    pub fn region_padding(&'a self) -> Result<Option<&'a [u8]>, RawHeaderError> {
         let header = self.header()?;
         let region_start = header.dsi_region_start()?;
-        Ok(slice_data(&self.data, region_start..header.arm9i.offset, || "DSi region padding")?)
+        if region_start == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(slice_data(&self.data, region_start..header.arm9i.offset, || "DSi region padding")?))
+        }
     }
 }
 

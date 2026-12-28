@@ -147,6 +147,11 @@ pub struct HeaderDsi {
     pub sd_public_sav_size: u32,
     /// SD/MMC private.sav file size.
     pub sd_private_sav_size: u32,
+    /// Whether the game has a SHA1-HMAC checksum of decrypted ARM9.
+    pub has_sha1_hmac_arm9: bool,
+    /// Whether the ARM9 program is modcrypted instead of the ARM9i program.
+    #[serde(default)]
+    pub arm9_modcrypted: bool,
 }
 
 /// Returns the build info offset to put in the ROM header, which is either absolute or relative to the start of the program
@@ -259,6 +264,8 @@ impl Header {
                 file_type: header.file_type,
                 sd_public_sav_size: header.sd_public_sav_size,
                 sd_private_sav_size: header.sd_private_sav_size,
+                has_sha1_hmac_arm9: header.sha1_hmac_arm9.iter().any(|x| *x != 0),
+                arm9_modcrypted: header.arm9_modcrypted(),
             }),
         }
     }
@@ -279,13 +286,14 @@ impl Header {
         let arm9_offset = context.arm9_offset.ok_or_else(|| MissingContextSnafu { what: "ARM9 offset" }.build())?;
         let arm7_offset = context.arm7_offset.ok_or_else(|| MissingContextSnafu { what: "ARM7 offset" }.build())?;
         let rom_size = context.rom_size.ok_or_else(|| MissingContextSnafu { what: "ROM size" }.build())?;
+        let total_rom_size = context.dsi.as_ref().map_or(rom_size, |dsi| dsi.rom_size_dsi.max(rom_size));
         let mut header = raw::Header {
             title: AsciiArray::from_str(&self.original.title)?,
             gamecode: self.original.gamecode,
             makercode: self.original.makercode,
             unitcode: self.original.unitcode,
             seed_select: self.original.seed_select,
-            capacity: Capacity::from_size(rom_size),
+            capacity: Capacity::from_size(total_rom_size),
             reserved0: [0; 7],
             dsi_flags: DsiFlags::new(),
             ds_flags: self.original.ds_flags,
@@ -414,7 +422,7 @@ impl Header {
             header.rsa_sha1.copy_from_slice(&ds_post_dsi.rsa_sha1);
         }
 
-        if let (Some(dsi), Some(context)) = (&self.dsi, &context.dsi) {
+        if let Some(dsi) = &self.dsi {
             header.dsi_flags = dsi.dsi_flags;
             header.memory_banks_wram = dsi.memory_banks_wram;
             header.memory_banks_arm9 = dsi.memory_banks_arm9;
@@ -423,8 +431,6 @@ impl Header {
             header.region_flags = dsi.region_flags;
             header.access_control = dsi.access_control;
             header.arm7_scfg_ext7_setting = dsi.arm7_scfg_ext7_setting;
-            header.ds_rom_region_end = context.ds_rom_region_end;
-            header.dsi_rom_region_end = context.dsi_rom_region_end;
             header.digest_sector_size = dsi.digest.sector_size;
             header.digest_sector_count = dsi.digest.block_sector_count;
             header.sd_shared2_0000_size = dsi.sd_shared2_0000_size;
@@ -444,26 +450,34 @@ impl Header {
             gamecode_rev.0.reverse();
             header.gamecode_rev = gamecode_rev;
 
-            header.arm9i = context.arm9i;
-            header.arm7i = context.arm7i;
-            header.arm9i_build_info_offset = context.arm9i_build_info_offset;
-            header.arm7i_build_info_offset = context.arm7i_build_info_offset;
-            header.modcrypt_area_1 = context.modcrypt_area_1;
-            header.modcrypt_area_2 = context.modcrypt_area_2;
-            header.digest_ds_area = context.digest_ds_area;
-            header.digest_dsi_area = context.digest_dsi_area;
-            header.digest_sector_hashtable = context.digest_sector_hashtable;
-            header.digest_block_hashtable = context.digest_block_hashtable;
-            header.rom_size_dsi = context.rom_size_dsi;
-            header.banner_size = context.banner_size;
+            if let Some(context) = &context.dsi {
+                header.ds_rom_region_end = context.ds_rom_region_end;
+                header.dsi_rom_region_end = context.dsi_rom_region_end;
 
-            header.sha1_hmac_banner = context.sha1_hmac_banner;
-            header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
-            header.sha1_hmac_arm9 = context.sha1_hmac_arm9;
-            header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
-            header.sha1_hmac_digest = context.sha1_hmac_digest;
-            header.sha1_hmac_arm9i = context.sha1_hmac_arm9i;
-            header.sha1_hmac_arm7i = context.sha1_hmac_arm7i;
+                header.arm9i = context.arm9i;
+                header.arm7i = context.arm7i;
+                header.arm9i_build_info_offset = context.arm9i_build_info_offset;
+                header.arm7i_build_info_offset = context.arm7i_build_info_offset;
+                header.modcrypt_area_1 = context.modcrypt_area_1;
+                header.modcrypt_area_2 = context.modcrypt_area_2;
+                header.digest_ds_area = context.digest_ds_area;
+                header.digest_dsi_area = context.digest_dsi_area;
+                header.digest_sector_hashtable = context.digest_sector_hashtable;
+                header.digest_block_hashtable = context.digest_block_hashtable;
+                header.rom_size_dsi = context.rom_size_dsi;
+
+                header.sha1_hmac_banner = context.sha1_hmac_banner;
+                header.sha1_hmac_arm9 = context.sha1_hmac_arm9.unwrap_or_default();
+                header.sha1_hmac_digest = context.sha1_hmac_digest;
+                header.sha1_hmac_arm9i = context.sha1_hmac_arm9i;
+                header.sha1_hmac_arm7i = context.sha1_hmac_arm7i;
+            }
+
+            if let Some(context) = &context.dsi_header {
+                header.banner_size = rom.banner().version().banner_size() as u32;
+                header.sha1_hmac_arm9_with_secure_area = context.sha1_hmac_arm9_with_secure_area;
+                header.sha1_hmac_arm7 = context.sha1_hmac_arm7;
+            }
         }
 
         #[allow(clippy::indexing_slicing)] // upper bound is inside the header

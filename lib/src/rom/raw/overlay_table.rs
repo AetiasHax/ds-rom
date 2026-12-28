@@ -1,9 +1,12 @@
 use std::{borrow::Cow, fmt::Display};
 
+use serde::Serialize;
+
 use super::{HmacSha1Signature, Overlay};
 use crate::crypto::hmac_sha1::HmacSha1;
 
 /// An overlay table, used for both ARM9 and ARM7 overlays. This is the raw struct, see the plain one [here](crate::rom::OverlayTable).
+#[derive(Serialize)]
 pub struct OverlayTable<'a> {
     overlays: Cow<'a, [Overlay]>,
     signature: Option<HmacSha1Signature>,

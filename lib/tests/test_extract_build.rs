@@ -34,7 +34,12 @@ fn test_extract_build() -> Result<()> {
         let build_path = path.with_file_name(format!("build_{file_name}"));
         let config_path = extract_path.join("config.yaml");
 
-        let rom = Rom::load(&config_path, RomLoadOptions { key: Some(&test.key), ..Default::default() })?;
+        let mut rom = Rom::load(&config_path, RomLoadOptions { key: Some(&test.key), ..Default::default() })?;
+        if rom.hmac_sha1().is_none()
+            && let Some(hmac_sha1) = test.hmac_sha1.clone()
+        {
+            rom.set_hmac_sha1(Some(hmac_sha1));
+        }
         let raw_rom = rom.build(Some(&test.key))?;
         raw_rom.save(&build_path)?;
 

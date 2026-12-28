@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::{fs::File, io::Read as _, path::PathBuf};
 
 use anyhow::{Result, bail};
 use clap::Args;
 use ds_rom::{
-    crypto::blowfish::BlowfishKey,
+    crypto::{blowfish::BlowfishKey, hmac_sha1::HmacSha1},
     rom::{Rom, RomLoadOptions, RomSaveError},
 };
 
@@ -17,6 +17,10 @@ pub struct Build {
     /// Nintendo DS ARM7 BIOS file
     #[arg(long, short = '7')]
     arm7_bios: Option<PathBuf>,
+
+    /// Path to HMAC-SHA1 key, overriding config's arm9_hmac_sha1_key
+    #[arg(long, short = 'k')]
+    hmac_sha1_key: Option<PathBuf>,
 
     /// Output ROM
     #[arg(long, short = 'o')]
@@ -36,12 +40,21 @@ impl Build {
         };
 
         let options = RomLoadOptions { key: key.as_ref(), compress: !self.no_compress, ..Default::default() };
-        let rom = match Rom::load(&self.config, options) {
+        let mut rom = match Rom::load(&self.config, options) {
             Err(RomSaveError::BlowfishKeyNeeded) => {
                 bail!("The ROM is encrypted, please provide ARM7 BIOS");
             }
             result => result?,
         };
+
+        if let Some(hmac_sha1_key) = &self.hmac_sha1_key {
+            let mut file = File::open(hmac_sha1_key)?;
+            let mut key = [0u8; 64];
+            file.read_exact(&mut key)?;
+            let hmac_sha1 = HmacSha1::new(key);
+            rom.set_hmac_sha1(Some(hmac_sha1));
+        }
+
         let raw_rom = rom.build(key.as_ref())?;
         raw_rom.save(&self.rom)?;
         Ok(())

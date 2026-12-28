@@ -1,11 +1,14 @@
 use std::{collections::HashMap, path::PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use ds_rom::{
     compress::lz77::Lz77,
     crypto::{blowfish::BlowfishKey, dsprot::DsProtDecryptOptions, hmac_sha1::HmacSha1},
-    rom::{self, Arm7i, Arm9, Arm9i, Logo, Overlay, Rom, raw},
+    rom::{
+        self, Arm7, Arm7i, Arm9, Arm9i, Logo, Overlay, Rom,
+        raw::{self, FileAlloc, Fnt, Header},
+    },
 };
 
 use crate::print_hex;
@@ -46,17 +49,62 @@ impl Dump {
         };
 
         let rom = raw::Rom::from_file(self.rom.clone())?;
-        let header = rom.header()?;
-        let mut arm9 = rom.arm9()?;
-        let mut arm7 = rom.arm7()?;
+        let container = RomContainer { rom, key, encrypt: self.encrypt, decompress: self.decompress, compress: self.compress };
+
+        match &self.command {
+            DumpCommand::Header(dump_header) => dump_header.run(container),
+            DumpCommand::Arm9(dump_arm9) => dump_arm9.run(container),
+            DumpCommand::BuildInfo(dump_build_info) => dump_build_info.run(container),
+            DumpCommand::Arm7(dump_arm7) => dump_arm7.run(container),
+            DumpCommand::Arm9OverlayTable(dump_arm9_overlay_table) => dump_arm9_overlay_table.run(container),
+            DumpCommand::Arm7OverlayTable(dump_arm7_overlay_table) => dump_arm7_overlay_table.run(container),
+            DumpCommand::AutoloadInfo(dump_autoload_info) => dump_autoload_info.run(container),
+            DumpCommand::Autoload(dump_autoload) => dump_autoload.run(container),
+            DumpCommand::Fnt(dump_fnt) => dump_fnt.run(container),
+            DumpCommand::Banner(dump_banner) => dump_banner.run(container),
+            DumpCommand::Arm9Overlay(dump_arm9_overlay) => dump_arm9_overlay.run(container),
+            DumpCommand::Arm7Overlay(dump_arm7_overlay) => dump_arm7_overlay.run(container),
+            DumpCommand::Arm9Footer(dump_arm9_footer) => dump_arm9_footer.run(container),
+            DumpCommand::Arm9OverlaySignatures(dump_arm9_overlay_signatures) => dump_arm9_overlay_signatures.run(container),
+            DumpCommand::MultibootSignature(dump_multiboot_signature) => dump_multiboot_signature.run(container),
+            DumpCommand::Libraries(dump_libraries) => dump_libraries.run(container),
+            DumpCommand::DsProt(dump_dsprot) => dump_dsprot.run(container),
+            DumpCommand::Arm9i(dump_arm9i) => dump_arm9i.run(container),
+            DumpCommand::Arm7i(dump_arm7i) => dump_arm7i.run(container),
+            DumpCommand::Arm9iBuildInfo(dump_arm9i_build_info) => dump_arm9i_build_info.run(container),
+            DumpCommand::Arm7iBuildInfo(dump_arm7i_build_info) => dump_arm7i_build_info.run(container),
+            DumpCommand::Arm9iAutoloadInfo(dump_arm9i_autoload_info) => dump_arm9i_autoload_info.run(container),
+            DumpCommand::Arm7iAutoloadInfo(dump_arm7i_autoload_info) => dump_arm7i_autoload_info.run(container),
+            DumpCommand::Arm9iAutoload(dump_arm9i_autoload) => dump_arm9i_autoload.run(container),
+            DumpCommand::Arm7iAutoload(dump_arm7i_autoload) => dump_arm7i_autoload.run(container),
+        }
+    }
+}
+
+struct RomContainer<'a> {
+    rom: raw::Rom<'a>,
+    key: Option<BlowfishKey>,
+    encrypt: bool,
+    decompress: bool,
+    compress: bool,
+}
+
+impl<'a> RomContainer<'a> {
+    fn header(&self) -> Result<Header> {
+        Ok(*self.rom.header()?)
+    }
+
+    fn arm9(&'a self) -> Result<Arm9<'a>> {
+        let header = self.header()?;
+        let mut arm9 = self.rom.arm9()?;
         if arm9.is_encrypted()
-            && let Some(key) = &key
+            && let Some(key) = &self.key
         {
             arm9.decrypt(key, header.gamecode.to_le_u32())?;
         }
         if self.encrypt
             && !arm9.is_encrypted()
-            && let Some(key) = &key
+            && let Some(key) = &self.key
         {
             arm9.encrypt(key, header.gamecode.to_le_u32())?;
         }
@@ -66,53 +114,93 @@ impl Dump {
         if self.compress && !arm9.build_info()?.is_compressed() {
             arm9.compress()?;
         }
-        let (arm9i, arm7i) = if rom.header()?.has_dsi_area() {
-            let mut arm9i = rom.arm9i()?;
-            if arm9i.is_modcrypted() {
-                arm9i.apply_modcrypt(header);
-            }
-            if self.decompress && arm9i.is_compressed(&arm9)? {
-                arm9i.decompress(&mut arm9)?;
-            }
-            if self.compress && !arm9i.is_compressed(&arm9)? {
-                arm9i.compress(&mut arm9)?;
-            }
-            let mut arm7i = rom.arm7i()?;
-            if arm7i.is_modcrypted() {
-                arm7i.apply_modcrypt(header);
-            }
-            if self.decompress && arm7i.is_compressed(&arm7)? {
-                arm7i.decompress(&mut arm7)?;
-            }
-            if self.compress && !arm7i.is_compressed(&arm7)? {
-                arm7i.compress(&mut arm7)?;
-            }
-            (Some(arm9i), Some(arm7i))
-        } else {
-            (None, None)
-        };
+        Ok(arm9)
+    }
 
-        match &self.command {
-            DumpCommand::Header(dump_header) => dump_header.run(&rom),
-            DumpCommand::Arm9(dump_arm9) => dump_arm9.run(&arm9),
-            DumpCommand::BuildInfo(dump_build_info) => dump_build_info.run(&arm9),
-            DumpCommand::Arm7(dump_arm7) => dump_arm7.run(&rom),
-            DumpCommand::Arm9OverlayTable(dump_arm9_overlay_table) => dump_arm9_overlay_table.run(&rom),
-            DumpCommand::Arm7OverlayTable(dump_arm7_overlay_table) => dump_arm7_overlay_table.run(&rom),
-            DumpCommand::AutoloadInfo(dump_autoload_info) => dump_autoload_info.run(&mut arm9),
-            DumpCommand::Autoload(dump_autoload) => dump_autoload.run(&mut arm9),
-            DumpCommand::Fnt(dump_fnt) => dump_fnt.run(&rom),
-            DumpCommand::Banner(dump_banner) => dump_banner.run(&rom),
-            DumpCommand::Arm9Overlay(dump_arm9_overlay) => dump_arm9_overlay.run(&rom, self.decompress, self.compress),
-            DumpCommand::Arm7Overlay(dump_arm7_overlay) => dump_arm7_overlay.run(&rom),
-            DumpCommand::Arm9Footer(dump_arm9_footer) => dump_arm9_footer.run(&rom),
-            DumpCommand::Arm9OverlaySignatures(dump_arm9_overlay_signatures) => dump_arm9_overlay_signatures.run(&rom),
-            DumpCommand::MultibootSignature(dump_multiboot_signature) => dump_multiboot_signature.run(&rom),
-            DumpCommand::Libraries(dump_libraries) => dump_libraries.run(&rom),
-            DumpCommand::DsProt(dump_dsprot) => dump_dsprot.run(&rom),
-            DumpCommand::Arm9i(dump_arm9i) => dump_arm9i.run(arm9i.as_ref()),
-            DumpCommand::Arm7i(dump_arm7i) => dump_arm7i.run(arm7i.as_ref()),
+    fn arm7(&'a self) -> Result<Arm7<'a>> {
+        Ok(self.rom.arm7()?)
+    }
+
+    fn arm9_overlay_table(&'a self) -> Result<raw::OverlayTable<'a>> {
+        Ok(self.rom.arm9_overlay_table()?)
+    }
+
+    fn arm7_overlay_table(&'a self) -> Result<raw::OverlayTable<'a>> {
+        Ok(self.rom.arm7_overlay_table()?)
+    }
+
+    fn fnt(&'a self) -> Result<Fnt<'a>> {
+        Ok(self.rom.fnt()?)
+    }
+
+    fn fat(&'a self) -> Result<&'a [FileAlloc]> {
+        Ok(self.rom.fat()?)
+    }
+
+    fn rom(&self) -> &raw::Rom<'_> {
+        &self.rom
+    }
+
+    fn banner(&self) -> Result<raw::Banner<'_>> {
+        Ok(self.rom.banner()?)
+    }
+
+    fn arm9_overlays(&self) -> Result<&[raw::Overlay]> {
+        Ok(self.rom.arm9_overlays()?)
+    }
+
+    fn arm7_overlays(&self) -> Result<&[raw::Overlay]> {
+        Ok(self.rom.arm7_overlays()?)
+    }
+
+    fn decompress(&self) -> bool {
+        self.decompress
+    }
+
+    fn compress(&self) -> bool {
+        self.compress
+    }
+
+    fn arm9_footer(&self) -> Result<Option<&raw::Arm9Footer>> {
+        Ok(self.rom.arm9_footer()?)
+    }
+
+    fn plain_rom(&'a self) -> Result<Rom<'a>> {
+        Ok(Rom::extract(&self.rom)?)
+    }
+
+    fn arm9i(&'a self) -> Result<(Arm9i<'a>, Arm9<'a>)> {
+        let header = self.rom.header()?;
+        ensure!(header.has_dsi_area(), "This title has no ARM9i program");
+        let mut arm9i = self.rom.arm9i()?;
+        if arm9i.is_modcrypted() {
+            arm9i.apply_modcrypt(header);
         }
+        let mut arm9 = self.rom.arm9()?;
+        if self.decompress && arm9i.is_compressed(&arm9)? {
+            arm9i.decompress(&mut arm9)?;
+        }
+        if self.compress && !arm9i.is_compressed(&arm9)? {
+            arm9i.compress(&mut arm9)?;
+        }
+        Ok((arm9i, arm9))
+    }
+
+    fn arm7i(&'a self) -> Result<(Arm7i<'a>, Arm7<'a>)> {
+        let header = self.rom.header()?;
+        ensure!(header.has_dsi_area(), "This title has no ARM7i program");
+        let mut arm7i = self.rom.arm7i()?;
+        if arm7i.is_modcrypted() {
+            arm7i.apply_modcrypt(header);
+        }
+        let mut arm7 = self.rom.arm7()?;
+        if self.decompress && arm7i.is_compressed(&arm7)? {
+            arm7i.decompress(&mut arm7)?;
+        }
+        if self.compress && !arm7i.is_compressed(&arm7)? {
+            arm7i.compress(&mut arm7)?;
+        }
+        Ok((arm7i, arm7))
     }
 }
 
@@ -150,6 +238,18 @@ enum DumpCommand {
     Arm9i(DumpArm9i),
     #[command(name = "arm7i")]
     Arm7i(DumpArm7i),
+    #[command(name = "arm9i-build-info")]
+    Arm9iBuildInfo(DumpArm9iBuildInfo),
+    #[command(name = "arm7i-build-info")]
+    Arm7iBuildInfo(DumpArm7iBuildInfo),
+    #[command(name = "arm9i-autoload-info")]
+    Arm9iAutoloadInfo(DumpArm9iAutoloadInfo),
+    #[command(name = "arm7i-autoload-info")]
+    Arm7iAutoloadInfo(DumpArm7iAutoloadInfo),
+    #[command(name = "arm9i-autoload")]
+    Arm9iAutoload(DumpArm9iAutoload),
+    #[command(name = "arm7i-autoload")]
+    Arm7iAutoload(DumpArm7iAutoload),
 }
 
 /// Shows the contents of the ROM header.
@@ -158,18 +258,25 @@ struct DumpHeader {
     /// Changes the header logo to this PNG.
     #[arg(long, short = 'l')]
     header_logo: Option<PathBuf>,
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
 }
 
 impl DumpHeader {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let mut header = *rom.header()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let mut header = container.header()?;
 
         if let Some(header_logo) = &self.header_logo {
             let logo = Logo::from_png(header_logo)?;
             header.logo.copy_from_slice(&logo.compress()?);
         }
 
-        rprintln!("ROM header:\n{}", header.display(2))?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &header)?;
+        } else {
+            rprintln!("ROM header:\n{}", header.display(2))?;
+        }
 
         Ok(())
     }
@@ -192,7 +299,9 @@ struct DumpArm9 {
 }
 
 impl DumpArm9 {
-    pub fn run(&self, arm9: &Arm9) -> Result<()> {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm9 = container.arm9()?;
+
         if self.compare_lz77 {
             let mut recompressed = arm9.clone();
             recompressed.decompress()?;
@@ -216,12 +325,21 @@ impl DumpArm9 {
 
 /// Shows the contents of the ARM9 build info.
 #[derive(Args)]
-struct DumpBuildInfo {}
+struct DumpBuildInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpBuildInfo {
-    pub fn run(&self, arm9: &Arm9) -> Result<()> {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm9 = container.arm9()?;
         let build_info = arm9.build_info()?;
-        rprintln!("ARM9 build info:\n{}", build_info.display(2))?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), build_info)?;
+        } else {
+            rprintln!("ARM9 build info:\n{}", build_info.display(2))?;
+        }
 
         Ok(())
     }
@@ -236,8 +354,8 @@ struct DumpArm7 {
 }
 
 impl DumpArm7 {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let arm7 = rom.arm7()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm7 = container.arm7()?;
         print_hex(arm7.full_data(), self.raw, arm7.base_address())?;
 
         Ok(())
@@ -255,17 +373,25 @@ struct DumpArm9OverlayTable {
     /// Prints the overlay table as raw bytes.
     #[arg(long, short = 'R')]
     raw: bool,
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
 }
 
 impl DumpArm9OverlayTable {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let mut arm9 = rom.arm9()?.clone();
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let mut arm9 = container.arm9()?;
         arm9.decompress()?;
-        let arm9_ovt = rom.arm9_overlay_table_with(&arm9)?;
+        let arm9_ovt = container.arm9_overlay_table()?;
+
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &arm9_ovt)?;
+            return Ok(());
+        }
 
         if self.bytes {
             let bytes = arm9_ovt.as_bytes();
-            print_hex(bytes, self.raw, rom.header()?.arm9_overlays.offset)?;
+            print_hex(bytes, self.raw, container.header()?.arm9_overlays.offset)?;
             return Ok(());
         }
 
@@ -293,11 +419,19 @@ impl DumpArm9OverlayTable {
 
 /// Prints the contents of the ARM7 overlay table.
 #[derive(Args)]
-struct DumpArm7OverlayTable {}
+struct DumpArm7OverlayTable {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpArm7OverlayTable {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let arm7_ovt = rom.arm7_overlay_table()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm7_ovt = container.arm7_overlay_table()?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &arm7_ovt)?;
+            return Ok(());
+        }
         rprintln!("ARM7 overlay table:\n{}", arm7_ovt.display(2))?;
 
         Ok(())
@@ -306,21 +440,30 @@ impl DumpArm7OverlayTable {
 
 /// Prints information about autoload blocks.
 #[derive(Args)]
-struct DumpAutoloadInfo {}
+struct DumpAutoloadInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpAutoloadInfo {
-    pub fn run(&self, arm9: &mut Arm9) -> Result<()> {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let mut arm9 = container.arm9()?;
         arm9.decompress()?;
         let autoload_infos = arm9.autoload_infos()?;
-        for autoload_info in autoload_infos {
-            rprintln!("Autoload info:\n{}", autoload_info.display(2))?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &autoload_infos)?;
+        } else {
+            for autoload_info in autoload_infos {
+                rprintln!("Autoload info:\n{}", autoload_info.display(2))?;
+            }
         }
 
         Ok(())
     }
 }
 
-/// Prints the contents of an autoload block.
+/// Prints the contents of an ARM9 autoload block.
 #[derive(Args)]
 struct DumpAutoload {
     /// The autoload block's index.
@@ -332,7 +475,8 @@ struct DumpAutoload {
 }
 
 impl DumpAutoload {
-    pub fn run(&self, arm9: &mut Arm9) -> Result<()> {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let mut arm9 = container.arm9()?;
         arm9.decompress()?;
         let autoloads = arm9.autoloads()?;
         if autoloads.is_empty() {
@@ -355,10 +499,10 @@ impl DumpAutoload {
 struct DumpFnt {}
 
 impl DumpFnt {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let fnt = rom.fnt()?;
-        let fat = rom.fat()?;
-        let root = rom::FileSystem::parse(&fnt, fat, rom)?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let fnt = container.fnt()?;
+        let fat = container.fat()?;
+        let root = rom::FileSystem::parse(&fnt, fat, container.rom())?;
         rprintln!("Files:\n{}", root.display(2))?;
 
         Ok(())
@@ -370,8 +514,8 @@ impl DumpFnt {
 struct DumpBanner {}
 
 impl DumpBanner {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let banner = rom.banner()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let banner = container.banner()?;
         rprintln!("ROM banner:\n{}", banner.display(2))?;
 
         Ok(())
@@ -398,8 +542,8 @@ struct DumpArm9Overlay {
 }
 
 impl DumpArm9Overlay {
-    pub fn run(&self, rom: &raw::Rom, decompress: bool, compress: bool) -> Result<()> {
-        let arm9_ovt = rom.arm9_overlays()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm9_ovt = container.arm9_overlays()?;
         if arm9_ovt.is_empty() {
             bail!("There are no overlays");
         }
@@ -408,16 +552,16 @@ impl DumpArm9Overlay {
             bail!("Cannot print overlay with ID {}, max ID is {}", self.index, arm9_ovt.len() - 1);
         }
 
-        let mut arm9 = rom.arm9()?;
+        let mut arm9 = container.arm9()?;
         arm9.decompress()?;
 
         #[allow(clippy::indexing_slicing)] // index is manually checked
-        let mut overlay = Overlay::parse_arm9(&arm9_ovt[self.index], rom, &arm9)?;
+        let mut overlay = Overlay::parse_arm9(&arm9_ovt[self.index], container.rom(), &arm9)?;
 
-        if decompress && overlay.is_compressed() {
+        if container.decompress() && overlay.is_compressed() {
             overlay.decompress()?;
         }
-        if compress && !overlay.is_compressed() {
+        if container.compress() && !overlay.is_compressed() {
             overlay.compress()?;
         }
 
@@ -454,8 +598,8 @@ struct DumpArm7Overlay {
 }
 
 impl DumpArm7Overlay {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        let arm7_ovt = rom.arm7_overlays()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm7_ovt = container.arm7_overlays()?;
         if arm7_ovt.is_empty() {
             bail!("There are no overlays");
         }
@@ -465,7 +609,7 @@ impl DumpArm7Overlay {
         }
 
         #[allow(clippy::indexing_slicing)] // index is manually checked
-        let overlay = Overlay::parse_arm7(&arm7_ovt[self.index], rom)?;
+        let overlay = Overlay::parse_arm7(&arm7_ovt[self.index], container.rom())?;
         print_hex(overlay.full_data(), self.raw, overlay.base_address())?;
 
         Ok(())
@@ -503,12 +647,20 @@ fn compare_lz77(data_before: &[u8], data_after: &[u8], start: usize, base_addres
 
 /// Prints the contents of the ARM9 footer.
 #[derive(Args)]
-struct DumpArm9Footer {}
+struct DumpArm9Footer {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpArm9Footer {
-    pub fn run(&self, rom: &raw::Rom) -> Result<()> {
-        if let Some(arm9_footer) = rom.arm9_footer()? {
-            rprintln!("ARM9 footer:\n{}", arm9_footer.display(2))?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        if let Some(arm9_footer) = container.arm9_footer()? {
+            if self.yaml {
+                serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), arm9_footer)?;
+            } else {
+                rprintln!("ARM9 footer:\n{}", arm9_footer.display(2))?;
+            }
         } else {
             rprintln!("No ARM9 footer")?;
         }
@@ -527,8 +679,8 @@ struct DumpArm9OverlaySignatures {
 }
 
 impl DumpArm9OverlaySignatures {
-    pub fn run(&self, raw_rom: &raw::Rom) -> Result<()> {
-        let rom = Rom::extract(raw_rom)?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let rom = container.plain_rom()?;
 
         if self.verify {
             let mut arm9 = rom.arm9().clone();
@@ -574,14 +726,22 @@ impl DumpArm9OverlaySignatures {
 
 /// Prints the multiboot (download play) signature.
 #[derive(Args)]
-struct DumpMultibootSignature {}
+struct DumpMultibootSignature {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpMultibootSignature {
-    pub fn run(&self, raw_rom: &raw::Rom) -> Result<()> {
-        let rom = Rom::extract(raw_rom)?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let rom = container.plain_rom()?;
 
         if let Some(multiboot_signature) = rom.multiboot_signature() {
-            rprintln!("{}", multiboot_signature.display(2))?;
+            if self.yaml {
+                serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), multiboot_signature)?;
+            } else {
+                rprintln!("{}", multiboot_signature.display(2))?;
+            }
         } else {
             rprintln!("No multiboot signature found")?;
         }
@@ -592,18 +752,26 @@ impl DumpMultibootSignature {
 
 /// Prints libraries used by the game.
 #[derive(Args)]
-pub struct DumpLibraries {}
+struct DumpLibraries {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
 
 impl DumpLibraries {
-    pub fn run(&self, raw_rom: &raw::Rom) -> Result<()> {
-        let arm9 = raw_rom.arm9()?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let arm9 = container.arm9()?;
         let libraries = arm9.libraries()?;
 
-        if libraries.is_empty() {
-            rprintln!("No libraries found")?;
-        }
-        for library in libraries {
-            rprintln!("{}", library.display(2))?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &libraries)?;
+        } else {
+            if libraries.is_empty() {
+                rprintln!("No libraries found")?;
+            }
+            for library in libraries {
+                rprintln!("{}", library.display(2))?;
+            }
         }
 
         Ok(())
@@ -612,14 +780,15 @@ impl DumpLibraries {
 
 /// Prints information about DS Protect usage.
 #[derive(Args)]
-pub struct DumpDsProt {
+struct DumpDsProt {
+    /// Output in YAML format.
     #[arg(long)]
     yaml: bool,
 }
 
 impl DumpDsProt {
-    pub fn run(&self, raw_rom: &raw::Rom) -> Result<()> {
-        let mut rom = Rom::extract(raw_rom)?;
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let mut rom = container.plain_rom()?;
 
         let arm9 = rom.arm9_mut();
         arm9.decompress()?;
@@ -666,10 +835,8 @@ struct DumpArm9i {
 }
 
 impl DumpArm9i {
-    pub fn run(&self, arm9i: Option<&Arm9i>) -> Result<()> {
-        let Some(arm9i) = arm9i else {
-            bail!("This title has no ARM9i program");
-        };
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm9i, _) = container.arm9i()?;
         print_hex(arm9i.full_data(), self.raw, arm9i.offsets().base_address)?;
 
         Ok(())
@@ -685,11 +852,161 @@ struct DumpArm7i {
 }
 
 impl DumpArm7i {
-    pub fn run(&self, arm7i: Option<&Arm7i>) -> Result<()> {
-        let Some(arm7i) = arm7i else {
-            bail!("This title has no ARM7i program");
-        };
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm7i, _) = container.arm7i()?;
         print_hex(arm7i.full_data(), self.raw, arm7i.offsets().base_address)?;
+
+        Ok(())
+    }
+}
+
+/// Shows the contents of the ARM9i build info.
+#[derive(Args)]
+struct DumpArm9iBuildInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
+
+impl DumpArm9iBuildInfo {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm9i, arm9) = container.arm9i()?;
+        let build_info = arm9i.build_info(&arm9)?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), build_info)?;
+        } else {
+            rprintln!("ARM9i build info:\n{}", build_info.display(2))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Shows the contents of the ARM7i build info.
+#[derive(Args)]
+struct DumpArm7iBuildInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
+
+impl DumpArm7iBuildInfo {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm7i, arm7) = container.arm7i()?;
+        let build_info = arm7i.build_info(&arm7)?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), build_info)?;
+        } else {
+            rprintln!("ARM7i build info:\n{}", build_info.display(2))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Prints information about ARM9i autoload blocks.
+#[derive(Args)]
+struct DumpArm9iAutoloadInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
+
+impl DumpArm9iAutoloadInfo {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm9i, arm9) = container.arm9i()?;
+        let autoload_infos = arm9i.autoload_infos(&arm9)?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &autoload_infos)?;
+        } else {
+            for autoload_info in autoload_infos {
+                rprintln!("Autoload info:\n{}", autoload_info.display(2))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Prints information about ARM7i autoload blocks.
+#[derive(Args)]
+struct DumpArm7iAutoloadInfo {
+    /// Output in YAML format.
+    #[arg(long)]
+    yaml: bool,
+}
+
+impl DumpArm7iAutoloadInfo {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm7i, arm7) = container.arm7i()?;
+        let autoload_infos = arm7i.autoload_infos(&arm7)?;
+        if self.yaml {
+            serde_saphyr::to_io_writer(&mut std::io::stdout().lock(), &autoload_infos)?;
+        } else {
+            for autoload_info in autoload_infos {
+                rprintln!("Autoload info:\n{}", autoload_info.display(2))?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Prints the contents of an ARM9i autoload block.
+#[derive(Args)]
+struct DumpArm9iAutoload {
+    /// The autoload block's index.
+    index: usize,
+
+    /// Prints contents as raw bytes.
+    #[arg(long, short = 'R')]
+    raw: bool,
+}
+
+impl DumpArm9iAutoload {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm9i, arm9) = container.arm9i()?;
+        let autoloads = arm9i.autoloads(&arm9)?;
+        if autoloads.is_empty() {
+            bail!("There are no autoloads");
+        }
+        #[allow(clippy::arithmetic_side_effects)] // autoloads is not empty
+        if self.index >= autoloads.len() {
+            bail!("Cannot print autoload at index {}, max index is {}", self.index, autoloads.len() - 1);
+        }
+        #[allow(clippy::indexing_slicing)] // index is manually checked
+        let autoload = &autoloads[self.index];
+        print_hex(autoload.full_data(), self.raw, autoload.base_address())?;
+
+        Ok(())
+    }
+}
+
+/// Prints the contents of an ARM7i autoload block.
+#[derive(Args)]
+struct DumpArm7iAutoload {
+    /// The autoload block's index.
+    index: usize,
+
+    /// Prints contents as raw bytes.
+    #[arg(long, short = 'R')]
+    raw: bool,
+}
+
+impl DumpArm7iAutoload {
+    pub fn run(&self, container: RomContainer) -> Result<()> {
+        let (arm7i, arm7) = container.arm7i()?;
+        let autoloads = arm7i.autoloads(&arm7)?;
+        if autoloads.is_empty() {
+            bail!("There are no autoloads");
+        }
+        #[allow(clippy::arithmetic_side_effects)] // autoloads is not empty
+        if self.index >= autoloads.len() {
+            bail!("Cannot print autoload at index {}, max index is {}", self.index, autoloads.len() - 1);
+        }
+        #[allow(clippy::indexing_slicing)] // index is manually checked
+        let autoload = &autoloads[self.index];
+        print_hex(autoload.full_data(), self.raw, autoload.base_address())?;
 
         Ok(())
     }

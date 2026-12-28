@@ -21,7 +21,7 @@ use crate::{
     error::{DataOutOfBoundsError, OverflowError, slice_data, slice_data_mut},
     rom::{
         AutoloadError, DsProgram, DsiBuildInfoError, LibraryEntry,
-        raw::{DsiBuildInfo, Header},
+        raw::{Arm9iAutoloadKind, DsiBuildInfo, Header},
     },
     util::private::Sealed,
 };
@@ -62,7 +62,8 @@ const SECURE_AREA_UNENCRYPTED_THRESHOLD: usize = 256;
 
 const LZ77: Lz77 = Lz77 {};
 
-const COMPRESSION_START: usize = 0x4000;
+/// The size of the secure area.
+pub const SECURE_AREA_SIZE: usize = 0x4000;
 
 /// Errors related to [`Arm9`].
 #[derive(Debug, Snafu)]
@@ -289,7 +290,7 @@ pub struct Arm9Options {
 }
 
 /// Options for [`Arm9::with_autoloads`].
-pub struct Arm9WithTcmsOptions {
+pub struct Arm9WithAutoloadsOptions {
     /// Whether the program was compressed originally.
     pub originally_compressed: bool,
     /// Whether the program was encrypted originally.
@@ -299,6 +300,10 @@ pub struct Arm9WithTcmsOptions {
     /// Whether the program has an [`Arm9Footer`](super::raw::Arm9Footer).
     pub has_footer: bool,
 }
+
+/// Options for [`Arm9::with_autoloads`].
+#[deprecated(note = "use Arm9WithAutoloadsOptions instead")]
+pub type Arm9WithTcmsOptions = Arm9WithAutoloadsOptions;
 
 impl<'a> Arm9<'a> {
     /// Creates a new ARM9 program from raw data.
@@ -330,7 +335,7 @@ impl<'a> Arm9<'a> {
         mut data: Vec<u8>,
         autoloads: &[Autoload],
         offsets: Arm9Offsets,
-        options: Arm9WithTcmsOptions,
+        options: Arm9WithAutoloadsOptions,
     ) -> Result<Self, Arm9AutoloadError> {
         let autoload_blocks = (data.len() as u32)
             .checked_add(offsets.base_address)
@@ -350,7 +355,7 @@ impl<'a> Arm9<'a> {
             .checked_add(offsets.base_address)
             .ok_or_else(|| OverflowError::new("autoload infos end offset"))?;
 
-        let Arm9WithTcmsOptions { originally_compressed, originally_encrypted, dsprot_state, has_footer } = options;
+        let Arm9WithAutoloadsOptions { originally_compressed, originally_encrypted, dsprot_state, has_footer } = options;
         let mut arm9 =
             Self { data: data.into(), offsets, originally_compressed, originally_encrypted, dsprot_state, has_footer };
 
@@ -393,13 +398,13 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
-        let mut secure_area = [0u8; 0x4000];
+        let mut secure_area = [0u8; SECURE_AREA_SIZE];
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        secure_area.clone_from_slice(&self.data[0..0x4000]);
+        secure_area.clone_from_slice(&self.data[0..SECURE_AREA_SIZE]);
 
         let blowfish = Blowfish::new(key, gamecode, BlowfishLevel::Level2);
         blowfish.decrypt(&mut secure_area[0..8])?;
@@ -413,7 +418,7 @@ impl<'a> Arm9<'a> {
 
         secure_area[0..8].copy_from_slice(&SECURE_AREA_ID);
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        self.data.to_mut()[0..0x4000].copy_from_slice(&secure_area);
+        self.data.to_mut()[0..SECURE_AREA_SIZE].copy_from_slice(&secure_area);
         Ok(())
     }
 
@@ -428,25 +433,25 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
         let secure_area = self.encrypted_secure_area(key, gamecode)?;
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        self.data.to_mut()[0..0x4000].copy_from_slice(&secure_area);
+        self.data.to_mut()[0..SECURE_AREA_SIZE].copy_from_slice(&secure_area);
         Ok(())
     }
 
     /// Returns an encrypted copy of the secure area.
-    pub fn encrypted_secure_area(&self, key: &BlowfishKey, gamecode: u32) -> Result<[u8; 0x4000], Arm9Error> {
-        if self.data.len() < 0x4000 {
-            DataTooSmallSnafu { expected: 0x4000usize, actual: self.data.len() }.fail()?;
+    pub fn encrypted_secure_area(&self, key: &BlowfishKey, gamecode: u32) -> Result<[u8; SECURE_AREA_SIZE], Arm9Error> {
+        if self.data.len() < SECURE_AREA_SIZE {
+            DataTooSmallSnafu { expected: SECURE_AREA_SIZE, actual: self.data.len() }.fail()?;
         }
 
-        let mut secure_area = [0u8; 0x4000];
+        let mut secure_area = [0u8; SECURE_AREA_SIZE];
         #[allow(clippy::indexing_slicing)] // data.len() is checked
-        secure_area.copy_from_slice(&self.data[0..0x4000]);
+        secure_area.copy_from_slice(&self.data[0..SECURE_AREA_SIZE]);
         #[allow(clippy::indexing_slicing)] // data.len() is checked
         if self.data[0..8] != SECURE_AREA_ID {
             return Ok(secure_area);
@@ -465,8 +470,12 @@ impl<'a> Arm9<'a> {
 
     /// Returns a CRC checksum of the encrypted secure area.
     pub fn secure_area_crc(&self, key: &BlowfishKey, gamecode: u32) -> Result<u16, Arm9Error> {
-        let secure_area = self.encrypted_secure_area(key, gamecode)?;
-        Ok(CRC_16_MODBUS.checksum(&secure_area))
+        let crc = match self.encrypted_secure_area(key, gamecode) {
+            Ok(secure_area) => CRC_16_MODBUS.checksum(&secure_area),
+            Err(Arm9Error::DataTooSmall { .. }) => CRC_16_MODBUS.checksum(self.code()?),
+            Err(e) => Err(e)?,
+        };
+        Ok(crc)
     }
 
     /// Returns a reference to the build info.
@@ -588,7 +597,7 @@ impl<'a> Arm9<'a> {
             return Ok(());
         }
 
-        let data: Cow<[u8]> = LZ77.compress(&self.data, COMPRESSION_START)?.into_vec().into();
+        let data: Cow<[u8]> = LZ77.compress(&self.data, SECURE_AREA_SIZE)?.into_vec().into();
         let length = data.len();
         let compressed_code_end =
             self.base_address().checked_add(length as u32).ok_or_else(|| OverflowError::new("compressed code end address"))?;
@@ -987,6 +996,8 @@ impl AsRef<[u8]> for Arm9<'_> {
 impl Sealed for Arm9<'_> {}
 
 impl DsProgram for Arm9<'_> {
+    type DsiAutoloadKind = Arm9iAutoloadKind;
+
     fn modcrypt_counter(header: &Header) -> [u8; 16] {
         Modcrypt::counter(&header.sha1_hmac_arm9_with_secure_area)
     }

@@ -3,6 +3,7 @@ use std::{fmt::Display, mem::size_of};
 use bitfield_struct::bitfield;
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
+use serde_big_array::BigArray;
 use snafu::{Backtrace, Snafu};
 
 use crate::{
@@ -17,7 +18,7 @@ pub const DSI_REGION_UNIT: u32 = 0x80000;
 
 /// ROM header.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 pub struct Header {
     /// Short game title, normally in uppercase letters.
     pub title: AsciiArray<12>,
@@ -32,6 +33,7 @@ pub struct Header {
     /// ROM capacity, powers of two starting from 128kB.
     pub capacity: Capacity,
     /// Reserved, zero.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub reserved0: [u8; 7],
     /// DSi-specific flags.
     pub dsi_flags: DsiFlags,
@@ -86,10 +88,13 @@ pub struct Header {
     /// NAND end of RW area in multiples of 0x20000 (0x80000 on DSi).
     pub rw_nand_end: u16,
     /// Reserved, zero.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub reserved1: [u8; 0x18],
     /// Reserved, zero.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub reserved2: [u8; 0x10],
     /// Compressed logo, see [`Logo`].
+    #[serde(with = "BigArray")]
     pub logo: [u8; 0x9c],
     /// CRC checksum of [`Self::logo`].
     pub logo_crc: u16,
@@ -102,8 +107,10 @@ pub struct Header {
     /// Debug RAM address, only for debug builds.
     pub debug_ram_addr: u32,
     /// Reserved, zero
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub reserved3: [u8; 4],
     /// Reserved, zero
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub reserved4: [u8; 0x10],
     // The below fields only exists on games released after the DSi, and are otherwise zero.
     /// MBK1 to MBK5
@@ -162,11 +169,11 @@ pub struct Header {
     pub arm9i_build_info_offset: u32,
     /// ARM7i build info offset.
     pub arm7i_build_info_offset: u32,
-    /// Modcrypt area 1 offset.
+    /// ARM9i modcrypt area offset.
     pub modcrypt_area_1: TableOffset,
-    /// Modcrypt area 1 offset.
+    /// ARM7i modcrypt area offset.
     pub modcrypt_area_2: TableOffset,
-    /// Same as [`Self::gamecode`] but byte.reversed.
+    /// Same as [`Self::gamecode`] but byte reversed.
     pub gamecode_rev: AsciiArray<4>,
     /// File type.
     pub file_type: u32,
@@ -175,36 +182,54 @@ pub struct Header {
     /// SD/MMC private.sav file size.
     pub sd_private_sav_size: u32,
     /// Reserved, zero.
+    #[serde(with = "BigArray", skip_serializing_if = "array_is_zero")]
     pub reserved5: [u8; 0xb0],
     /// Age ratings.
     pub age_ratings: [u8; 0x10],
     /// SHA1-HMAC of ARM9 program including secure area.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_arm9_with_secure_area: [u8; 0x14],
     /// SHA1-HMAC of ARM7 program.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_arm7: [u8; 0x14],
     /// SHA1-HMAC of digest section.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_digest: [u8; 0x14],
     /// SHA1-HMAC of banner.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_banner: [u8; 0x14],
     /// SHA1-HMAC of decrypted ARM9i.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_arm9i: [u8; 0x14],
     /// SHA1-HMAC of decrypted ARM7i.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_arm7i: [u8; 0x14],
     /// Unknown SHA1-HMAC, defined by some games.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_unk1: [u8; 0x14],
     /// Unknown SHA1-HMAC, defined by some games.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_unk2: [u8; 0x14],
     /// SHA1-HMAC of ARM9 program excluding secure area.
+    #[serde(skip_serializing_if = "array_is_zero")]
     pub sha1_hmac_arm9: [u8; 0x14],
     /// Reserved, zero.
+    #[serde(with = "BigArray", skip_serializing_if = "array_is_zero")]
     pub reserved6: [u8; 0xa4c],
     /// Used for passing arguments in debug environment.
+    #[serde(with = "BigArray", skip_serializing_if = "array_is_zero")]
     pub debug_args: [u8; 0x180],
     /// RSA-SHA1 signature up to [`Self::debug_args`].
+    #[serde(with = "BigArray")]
     pub rsa_sha1: [u8; 0x80],
     /// Unreadable section of physical cartridges. Non-zero for dumps from Wii U Virtual Console
     /// titles.
+    #[serde(with = "BigArray", skip_serializing_if = "array_is_zero")]
     pub padding: [u8; 0x3000],
+}
+
+fn array_is_zero(array: &[u8]) -> bool {
+    array.iter().all(|&x| x == 0)
 }
 
 unsafe impl Zeroable for Header {}
@@ -246,7 +271,7 @@ pub enum RawHeaderError {
 impl Header {
     /// Returns the version of this [`Header`].
     pub fn version(&self) -> HeaderVersion {
-        if self.has_dsi_area() {
+        if self.has_dsi_fields() {
             HeaderVersion::Dsi
         } else if self.dsi_flags_2.0 != 0 {
             HeaderVersion::DsPostDsi
@@ -258,6 +283,11 @@ impl Header {
     /// Returns whether this ROM has a DSi area, which holds the ARM9i/ARM7i programs and the digest tables.
     pub fn has_dsi_area(&self) -> bool {
         self.unitcode & 2 != 0 && self.arm9i.size != 0
+    }
+
+    /// Returns whether this header contains DSi-specific fields.
+    pub fn has_dsi_fields(&self) -> bool {
+        self.dsi_flags.dsi_title()
     }
 
     /// Returns a [`Modcrypt`] instance using values from this [`Header`].
@@ -272,6 +302,11 @@ impl Header {
         } else {
             Some(Modcrypt::retail(self.gamecode.0, &self.sha1_hmac_arm9i))
         }
+    }
+
+    /// Returns whether the first Modcrypt area covers the ARM9 program, as opposed to the ARM9i program.
+    pub fn arm9_modcrypted(&self) -> bool {
+        self.dsi_flags.modcrypted() && self.modcrypt_area_1.size != 0 && self.modcrypt_area_1.offset == self.arm9.offset
     }
 
     /// Returns the DSi region start offset.
@@ -373,6 +408,61 @@ impl Display for DisplayHeader<'_> {
         writeln!(f, "{i}Debug size .............. : {:#x}", header.debug_size)?;
         writeln!(f, "{i}Debug RAM address ....... : {:#x}", header.debug_ram_addr)?;
         writeln!(f, "{i}Header size ............. : {:#x}", header.header_size)?;
+        if header.has_dsi_fields() {
+            let next_indent = self.indent.saturating_add(2);
+            writeln!(f, "{i}ARM9i program\n{}", header.arm9i.display(next_indent))?;
+            writeln!(f, "{i}ARM9i build info offset : {:#x}", header.arm9i_build_info_offset)?;
+            writeln!(f, "{i}ARM9i modcrypt area\n{}", header.modcrypt_area_1.display(next_indent))?;
+            writeln!(f, "{i}ARM7i program\n{}", header.arm7i.display(next_indent))?;
+            writeln!(f, "{i}ARM7i build info offset : {:#x}", header.arm7i_build_info_offset)?;
+            writeln!(f, "{i}ARM7i modcrypt area\n{}", header.modcrypt_area_2.display(next_indent))?;
+            writeln!(f, "{i}DS area digest range\n{}", header.digest_ds_area.display(next_indent))?;
+            writeln!(f, "{i}DSi area digest range\n{}", header.digest_dsi_area.display(next_indent))?;
+            writeln!(f, "{i}Digest sector hashtable\n{}", header.digest_sector_hashtable.display(next_indent))?;
+            writeln!(f, "{i}Digest block hashtable\n{}", header.digest_block_hashtable.display(next_indent))?;
+            writeln!(f, "{i}Digest sector size .... : {:#x}", header.digest_sector_size)?;
+            writeln!(f, "{i}Digest sector count ... : {}", header.digest_sector_count)?;
+            writeln!(f, "{i}Total ROM size ........ : {:#x}", header.rom_size_dsi)?;
+
+            writeln!(f, "{i}ARM9 SHA1-HMAC ........ : {:x?}", header.sha1_hmac_arm9)?;
+            writeln!(f, "{i}  Including secure area . : {:x?}", header.sha1_hmac_arm9_with_secure_area)?;
+            writeln!(f, "{i}ARM7 SHA1-HMAC ........ : {:x?}", header.sha1_hmac_arm7)?;
+            writeln!(f, "{i}Digest SHA1-HMAC ...... : {:x?}", header.sha1_hmac_digest)?;
+            writeln!(f, "{i}Banner SHA1-HMAC ...... : {:x?}", header.sha1_hmac_banner)?;
+            writeln!(f, "{i}ARM9i SHA1-HMAC ....... : {:x?}", header.sha1_hmac_arm9i)?;
+            writeln!(f, "{i}ARM7i SHA1-HMAC ....... : {:x?}", header.sha1_hmac_arm7i)?;
+            writeln!(f, "{i}Unknown SHA1-HMAC 1 ... : {:x?}", header.sha1_hmac_unk1)?;
+            writeln!(f, "{i}Unknown SHA1-HMAC 2 ... : {:x?}", header.sha1_hmac_unk2)?;
+
+            writeln!(f, "{i}Region flags .......... : {}", header.region_flags)?;
+            writeln!(f, "{i}Access control ........ : {}", header.access_control)?;
+            writeln!(f, "{i}ARM7 SCFG_EXT7 ........ : {}", header.arm7_scfg_ext7_setting)?;
+            writeln!(f, "{i}DSi flags 2 ........... : {}", header.dsi_flags_2)?;
+
+            writeln!(f, "{i}Memory banks WRAM ..... : {:x?}", header.memory_banks_wram)?;
+            writeln!(f, "{i}Memory banks ARM9 ..... : {:x?}", header.memory_banks_arm9)?;
+            writeln!(f, "{i}Memory banks ARM7 ..... : {:x?}", header.memory_banks_arm7)?;
+            writeln!(f, "{i}Memory bank 9 ......... : {:#x}", header.memory_bank_9)?;
+
+            writeln!(f, "{i}Banner size ........... : {:#x}", header.banner_size)?;
+            writeln!(f, "{i}shared2/0000 size ..... : {:#x}", header.sd_shared2_0000_size)?;
+            writeln!(f, "{i}shared2/0001 size ..... : {:#x}", header.sd_shared2_0001_size)?;
+            writeln!(f, "{i}shared2/0002 size ..... : {:#x}", header.sd_shared2_0002_size)?;
+            writeln!(f, "{i}shared2/0003 size ..... : {:#x}", header.sd_shared2_0003_size)?;
+            writeln!(f, "{i}shared2/0004 size ..... : {:#x}", header.sd_shared2_0004_size)?;
+            writeln!(f, "{i}shared2/0005 size ..... : {:#x}", header.sd_shared2_0005_size)?;
+            writeln!(f, "{i}public.sav size ....... : {:#x}", header.sd_public_sav_size)?;
+            writeln!(f, "{i}private.sav size ...... : {:#x}", header.sd_private_sav_size)?;
+
+            writeln!(f, "{i}EULA version .......... : {}", header.eula_version)?;
+            writeln!(f, "{i}Use age ratings ....... : {}", header.use_ratings)?;
+            writeln!(f, "{i}Age ratings ........... : {:x?}", header.age_ratings)?;
+            writeln!(f, "{i}File type ............. : {}", header.file_type)?;
+
+            writeln!(f, "{i}Debug arguments ....... : {:x?}", header.debug_args)?;
+
+            writeln!(f, "{i}Header RSA-SHA1 ....... : {:x?}", header.rsa_sha1)?;
+        }
         Ok(())
     }
 }
@@ -399,14 +489,14 @@ impl Display for HeaderVersion {
 }
 
 /// ROM capacity.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
 pub struct Capacity(pub u8);
 
 impl Capacity {
     /// Calculates the needed capacity from a given ROM size.
     pub fn from_size(size: u32) -> Self {
         #[allow(clippy::arithmetic_side_effects)] // u32::leading_zeros returns at most 32
-        let bits = 32 - size.leading_zeros() as u8;
+        let bits = 32 - size.saturating_sub(1).leading_zeros() as u8; // log2, rounded up
         Self(bits.saturating_sub(17))
     }
 }
@@ -503,7 +593,7 @@ impl Display for DsFlags {
 
 /// Program offset, used for ARM9, ARM7, ARM9i and ARM7i.
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod, Default)]
+#[derive(Clone, Copy, Zeroable, Pod, Default, Serialize)]
 pub struct ProgramOffset {
     /// ROM offset to start of program.
     pub offset: u32,
@@ -542,7 +632,7 @@ impl Display for DisplayProgramOffset<'_> {
 
 /// Offset to a table in the ROM.
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod, Default)]
+#[derive(Clone, Copy, Zeroable, Pod, Default, Serialize)]
 pub struct TableOffset {
     /// ROM offset to start of table.
     pub offset: u32,
@@ -642,6 +732,31 @@ pub struct AccessControl {
     debugger_common_client_key: bool,
 }
 
+impl Display for AccessControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut comma = false;
+        write_flag!(f, comma, self.common_client_key(), "Common client key");
+        write_flag!(f, comma, self.aes_slot_b(), "AES slot B");
+        write_flag!(f, comma, self.aes_slot_c(), "AES slot C");
+        write_flag!(f, comma, self.sd_card(), "SD card");
+        write_flag!(f, comma, self.nand_access(), "NAND access");
+        write_flag!(f, comma, self.card_power_on(), "Card power on");
+        write_flag!(f, comma, self.shared2_file(), "shared2 file");
+        write_flag!(f, comma, self.sign_jpeg_for_launcher(), "Sign JPEG for launcher");
+        write_flag!(f, comma, self.card_ds_mode(), "Card DS mode");
+        write_flag!(f, comma, self.ssl_client_cert(), "SSL client cert");
+        write_flag!(f, comma, self.sign_jpeg_for_user(), "Sign JPEG for user");
+        write_flag!(f, comma, self.photo_read(), "Photo read");
+        write_flag!(f, comma, self.photo_write(), "Photo write");
+        write_flag!(f, comma, self.sd_card_read(), "SD card read");
+        write_flag!(f, comma, self.sd_card_write(), "SD card write");
+        write_flag!(f, comma, self.card_save_read(), "Card save read");
+        write_flag!(f, comma, self.card_save_write(), "Card save write");
+        write_flag!(f, comma, self.debugger_common_client_key(), "Debugger common client key");
+        Ok(())
+    }
+}
+
 /// DSi-specific flags.
 #[bitfield(u32)]
 #[derive(Serialize, Deserialize)]
@@ -662,9 +777,35 @@ pub struct DsiFlags2 {
     pub reserved: u32,
 }
 
+impl Display for DsiFlags2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut comma = false;
+        write_flag!(f, comma, self.tsc_dsi_mode(), "TSC in DSi mode");
+        write_flag!(f, comma, self.require_eula_agreement(), "Require EULA agreement");
+        write_flag!(f, comma, self.dynamic_icon(), "Dynamic banner icon");
+        write_flag!(f, comma, self.launcher_wfc_icon(), "WFC icon in launcher");
+        write_flag!(f, comma, self.launcher_wireless_icon(), "Wireless icon in launcher");
+        write_flag!(f, comma, self.has_icon_sha1(), "Has icon SHA1");
+        write_flag!(f, comma, self.has_header_rsa(), "Has header RSA");
+        write_flag!(f, comma, self.developer_app(), "Developer app");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_from_size() {
+        assert_eq!(Capacity::from_size(0).0, 0);
+        assert_eq!(Capacity::from_size(0x20000).0, 0);
+        assert_eq!(Capacity::from_size(0x20001).0, 1);
+        assert_eq!(Capacity::from_size(0x14d000).0, 4);
+        assert_eq!(Capacity::from_size(0x200000).0, 4);
+        assert_eq!(Capacity::from_size(0x200001).0, 5);
+        assert_eq!(Capacity::from_size(u32::MAX).0, 15);
+    }
 
     #[test]
     fn capacity_display() {

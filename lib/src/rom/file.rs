@@ -359,7 +359,7 @@ impl<'a> FileSystem<'a> {
             if Self::is_dir(id) {
                 max_dir_id = max_dir_id.max(id);
                 let mut dir = Dir { id, name, parent_id: parent.id, children: vec![] };
-                let (max_child_dir_id, max_child_file_id) = Self::parse_subtable(ctx, &mut dir, depth.saturating_add(1))?;
+                let (max_child_file_id, max_child_dir_id) = Self::parse_subtable(ctx, &mut dir, depth.saturating_add(1))?;
                 max_dir_id = max_dir_id.max(max_child_dir_id);
                 max_file_id = max_file_id.max(max_child_file_id);
 
@@ -440,6 +440,10 @@ impl<'a> FileSystem<'a> {
             return Ok(None);
         };
 
+        Ok(Some(self.do_build_subtable(parent, first_file_id)?))
+    }
+
+    fn do_build_subtable(&self, parent: &Dir, first_file_id: u16) -> Result<FntSubtable<'a>, FileBuildError> {
         let mut data = vec![];
 
         for &child in &parent.children {
@@ -463,22 +467,22 @@ impl<'a> FileSystem<'a> {
             }
         }
 
-        Ok(Some(FntSubtable {
+        Ok(FntSubtable {
             directory: Cow::Owned(FntDirectory { subtable_offset: 0, first_file_id, parent_id: parent.parent_id }),
             data: Cow::Owned(data),
-        }))
+        })
     }
 
-    fn build_fnt_recursive(&'a self, subtables: &mut Vec<FntSubtable<'a>>, parent_id: u16) -> Result<(), FileBuildError> {
-        let parent = &self.dir(parent_id).ok_or_else(|| ItemMissingSnafu { id: parent_id }.build())?;
+    fn build_fnt_recursive(&'a self, subtables: &mut Vec<FntSubtable<'a>>, parent: &Dir) -> Result<(), FileBuildError> {
         let Some(subtable) = self.build_subtable(parent)? else {
             // Parent is empty
             return Ok(());
         };
         subtables.push(subtable);
-        for child in &parent.children {
-            if Self::is_dir(*child) {
-                self.build_fnt_recursive(subtables, *child)?;
+        for &child in &parent.children {
+            if Self::is_dir(child) {
+                let parent = self.dir(child).ok_or_else(|| ItemMissingSnafu { id: child }.build())?;
+                self.build_fnt_recursive(subtables, parent)?;
             }
         }
         Ok(())
@@ -492,7 +496,13 @@ impl<'a> FileSystem<'a> {
     /// [`MAX_SUBTABLES`](super::raw::MAX_SUBTABLES) directories.
     pub fn build_fnt(&self) -> Result<Fnt<'_>, FileBuildError> {
         let mut subtables = vec![];
-        self.build_fnt_recursive(&mut subtables, ROOT_DIR_ID)?;
+        let parent = self.dir(ROOT_DIR_ID).ok_or_else(|| ItemMissingSnafu { id: ROOT_DIR_ID }.build())?;
+        self.build_fnt_recursive(&mut subtables, parent)?;
+        // An "empty" FNT still has one subtable entry for the root, so that the number of subtable
+        // entries can be read when the title is launched
+        if subtables.is_empty() {
+            subtables.push(self.do_build_subtable(parent, 0)?);
+        }
         Ok(Fnt::new(subtables)?)
     }
 
@@ -690,14 +700,14 @@ impl<'a> FileSystem<'a> {
         Ok(())
     }
 
-    fn max_file_id_in(&self, parent_id: u16) -> u16 {
-        let mut max_id = 0;
+    fn max_file_id_in(&self, parent_id: u16) -> Option<u16> {
+        let mut max_id = None;
         if let Some(parent) = self.dir(parent_id) {
             for child in &parent.children {
                 let id = if Self::is_dir(*child) {
                     self.max_file_id_in(*child)
                 } else {
-                    *child
+                    Some(*child)
                 };
                 if id > max_id {
                     max_id = id;
@@ -707,8 +717,8 @@ impl<'a> FileSystem<'a> {
         max_id
     }
 
-    /// Returns the max file ID of this [`FileSystem`].
-    pub fn max_file_id(&self) -> u16 {
+    /// Returns the max file ID of this [`FileSystem`], or `None` if no files exist.
+    pub fn max_file_id(&self) -> Option<u16> {
         self.max_file_id_in(ROOT_DIR_ID)
     }
 
@@ -736,6 +746,7 @@ impl<'a> FileSystem<'a> {
                         parent_id: parent.id,
                         path_name: path,
                         offset: file.original_offset,
+                        is_empty: file.contents.is_empty(),
                     });
                 }
             }
@@ -799,13 +810,24 @@ impl<'a> FileSystem<'a> {
                 // Replace the children with their parent
                 let offset = paths[children_start].offset;
                 paths.drain(children_start..children_end);
-                paths.insert(children_start, PathOrder { id: parent_id, parent_id: parent.parent_id, path_name, offset });
+                paths.insert(children_start, PathOrder {
+                    id: parent_id,
+                    parent_id: parent.parent_id,
+                    path_name,
+                    offset,
+                    is_empty: false,
+                });
             } else {
                 children_start = children_end;
             }
         }
 
         Ok(paths.into_iter().map(|p| p.path_name).collect())
+    }
+
+    /// Returns `true` if the file system contains any type of file besides overlays.
+    pub fn contains_assets(&self) -> bool {
+        !self.files.is_empty()
     }
 }
 
@@ -863,6 +885,7 @@ struct PathOrder {
     parent_id: u16,
     path_name: String,
     offset: u32,
+    is_empty: bool,
 }
 
 impl PartialOrd for PathOrder {
@@ -873,7 +896,8 @@ impl PartialOrd for PathOrder {
 
 impl Ord for PathOrder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.offset.cmp(&other.offset)
+        // An empty file has the same offset as the file after it, so it must come first
+        (self.offset, !self.is_empty, self.id).cmp(&(other.offset, !other.is_empty, other.id))
     }
 }
 
@@ -959,6 +983,24 @@ mod tests {
     }
 
     #[test]
+    fn path_order_empty_file_first() {
+        let path_order =
+            |id, offset, is_empty| PathOrder { id, parent_id: ROOT_DIR_ID, path_name: String::new(), offset, is_empty };
+        let mut paths =
+            [path_order(0, 0x400, false), path_order(1, 0x200, false), path_order(3, 0x200, true), path_order(2, 0x200, true)];
+        paths.sort_unstable();
+        assert_eq!(paths.map(|path| path.id), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn contains_assets_with_fewer_files_than_overlays() {
+        let mut files = FileSystem::new(2);
+        assert!(!files.contains_assets());
+        files.make_child_file("file.bin".to_string(), ROOT_DIR_ID, vec![1, 2, 3]).unwrap();
+        assert!(files.contains_assets());
+    }
+
+    #[test]
     fn parse_valid_dirs() {
         parse(&make_fnt(&[&[0xf001, 0xf002], &[], &[]])).unwrap();
     }
@@ -979,6 +1021,26 @@ mod tests {
     fn parse_dir_listed_twice_is_error() {
         let result = parse(&make_fnt(&[&[0xf001, 0xf001], &[]]));
         assert!(matches!(result, Err(FileParseError::DirectoryRevisited { id: 0xf001, .. })));
+    }
+
+    #[test]
+    fn parse_next_ids_with_nested_dirs() {
+        let make_subtable = |data: &[u8]| FntSubtable {
+            directory: Cow::Owned(FntDirectory { subtable_offset: 0, first_file_id: 0, parent_id: 0 }),
+            data: Cow::Owned(data.to_vec()),
+        };
+        // /d/d/f, where the directories are 0xf001 and 0xf002 and the file is 0
+        let fnt = Fnt::new(vec![
+            make_subtable(&[0x81, b'd', 0x01, 0xf0, 0]),
+            make_subtable(&[0x81, b'd', 0x02, 0xf0, 0]),
+            make_subtable(&[0x01, b'f', 0]),
+        ])
+        .unwrap();
+        let header = vec![0u32; size_of::<raw::Header>() / 4];
+        let rom = raw::Rom::new(bytemuck::cast_slice::<u32, u8>(&header));
+        let files = FileSystem::parse(&fnt, &[FileAlloc { start: 0, end: 4 }], &rom).unwrap();
+        assert_eq!(files.next_file_id, 1);
+        assert_eq!(files.next_dir_id, 0xf003);
     }
 
     #[test]
@@ -1023,7 +1085,7 @@ mod tests {
         make_nested_dirs(&dir.0, MAX_DIR_DEPTH);
         let path = dir.0.clone();
         let files = with_small_stack(move || FileSystem::load(path, 0).unwrap());
-        assert_eq!(files.max_file_id(), 0);
+        assert_eq!(files.max_file_id(), Some(0));
     }
 
     #[test]

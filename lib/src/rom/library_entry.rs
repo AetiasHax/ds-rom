@@ -1,6 +1,9 @@
 use std::fmt::Display;
 
+use serde::Serialize;
+
 /// A library version string entry after the build info of an ARM9 program.
+#[derive(Serialize)]
 pub struct LibraryEntry<'a> {
     address: u32,
     version_string: &'a str,

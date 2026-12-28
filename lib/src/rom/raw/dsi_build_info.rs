@@ -1,6 +1,7 @@
 use std::{fmt::Display, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
+use serde::Serialize;
 use snafu::{Backtrace, Snafu};
 
 use crate::{
@@ -10,11 +11,11 @@ use crate::{
 
 /// Build info for the DSi programs. This is the raw version, see the plain one [here](super::super::DsiBuildInfo).
 #[repr(C)]
-#[derive(Clone, Copy, Zeroable, Pod)]
+#[derive(Clone, Copy, Zeroable, Pod, Serialize)]
 pub struct DsiBuildInfo {
-    /// Offset to the start of [`super::DsiAutoloadInfo`]s.
+    /// Start address for the [`super::DsiAutoloadInfo`]s.
     pub autoload_infos_start: u32,
-    /// Offset to the end of [`super::DsiAutoloadInfo`]s.
+    /// End address for the [`super::DsiAutoloadInfo`]s.
     pub autoload_infos_end: u32,
     /// Address where the autoload blocks start.
     pub autoload_blocks: u32,

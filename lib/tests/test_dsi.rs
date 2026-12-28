@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 use anyhow::{Result, anyhow};
 use ds_rom::{
     crypto::{blowfish::BlowfishKey, hmac_sha1::HmacSha1, modcrypt::Modcrypt},
-    rom::{DigestError, DigestParams, Rom, RomBuildError, RomLoadOptions, raw},
+    rom::{Banner, DigestError, DigestParams, Rom, RomBuildError, RomLoadOptions, raw},
 };
 use walkdir::WalkDir;
 
@@ -39,6 +39,8 @@ fn digest_form(rom: &[u8], key: &BlowfishKey) -> Result<Vec<u8>> {
     let arm9 = raw_rom.arm9()?;
     let encrypted = arm9.encrypted_secure_area(key, header.gamecode.to_le_u32())?;
     let start = header.arm9.offset as usize;
+    // If Modcrypt area 1 covers the ARM9 instead of the ARM9i, then `raw::Rom::arm9` has already decrypted it
+    form[start..start + arm9.full_data().len()].copy_from_slice(arm9.full_data());
     form[start..start + encrypted.len()].copy_from_slice(&encrypted);
 
     if header.dsi_flags.modcrypted() {
@@ -46,7 +48,7 @@ fn digest_form(rom: &[u8], key: &BlowfishKey) -> Result<Vec<u8>> {
         for (area, counter) in
             [(header.modcrypt_area_1, header.sha1_hmac_arm9_with_secure_area), (header.modcrypt_area_2, header.sha1_hmac_arm7)]
         {
-            if area.size == 0 {
+            if area.size == 0 || area.offset == header.arm9.offset {
                 continue;
             }
             let start = area.offset as usize;
@@ -102,8 +104,9 @@ fn compute_hashes(rom: &[u8], key: &BlowfishKey) -> Result<DsiHashes> {
     })
 }
 
-/// Checks that every hash a DSi ROM stores actually describes its own contents.
-fn assert_self_consistent(rom: &[u8], key: &BlowfishKey, label: &str) -> Result<DsiHashes> {
+/// Checks that every hash a DSi ROM stores actually describes its own contents. Some ROMs leave the ARM9 hash without secure
+/// area zeroed, in which case `has_arm9_hash` is false and the hash must stay zeroed.
+fn assert_self_consistent(rom: &[u8], key: &BlowfishKey, has_arm9_hash: bool, label: &str) -> Result<DsiHashes> {
     let hashes = compute_hashes(rom, key)?;
     let raw_rom = raw::Rom::new(rom.to_vec());
     let header = raw_rom.header()?;
@@ -121,7 +124,8 @@ fn assert_self_consistent(rom: &[u8], key: &BlowfishKey, label: &str) -> Result<
     );
     assert_eq!(header.sha1_hmac_digest, hashes.digest_master, "{label}: digest master hash");
     assert_eq!(header.sha1_hmac_arm9_with_secure_area, hashes.arm9_with_secure_area, "{label}: ARM9 hash with secure area");
-    assert_eq!(header.sha1_hmac_arm9, hashes.arm9, "{label}: ARM9 hash");
+    let expected_arm9 = if has_arm9_hash { hashes.arm9 } else { [0; 20] };
+    assert_eq!(header.sha1_hmac_arm9, expected_arm9, "{label}: ARM9 hash");
     assert_eq!(header.sha1_hmac_arm7, hashes.arm7, "{label}: ARM7 hash");
     assert_eq!(header.sha1_hmac_banner, hashes.banner, "{label}: banner hash");
     assert_eq!(header.sha1_hmac_arm9i, hashes.arm9i, "{label}: ARM9i hash");
@@ -132,6 +136,25 @@ fn assert_self_consistent(rom: &[u8], key: &BlowfishKey, label: &str) -> Result<
 fn build(extract_path: &Path, key: &BlowfishKey) -> Result<Vec<u8>> {
     let rom = Rom::load(extract_path.join("config.yaml"), RomLoadOptions { key: Some(key), ..Default::default() })?;
     Ok(rom.build(Some(key))?.data().to_vec())
+}
+
+/// Returns the ARM9 of `rom` with the ARM9i's compressed end address zeroed. That address is stored in the ARM9 but depends on
+/// how well the ARM9i compresses, so it can change when only the ARM9i was modified.
+fn arm9_without_arm9i_end(rom: &[u8]) -> Result<Vec<u8>> {
+    let raw_rom = raw::Rom::new(rom.to_vec());
+    let mut arm9 = raw_rom.arm9()?;
+    raw_rom.arm9i()?.build_info_mut(&mut arm9)?.compressed_code_end = 0;
+    Ok(arm9.full_data().to_vec())
+}
+
+/// Replaces the last character of the English banner title, leaving its length alone.
+fn modify_banner_title(path: &Path) -> Result<()> {
+    let mut banner: Banner = serde_saphyr::from_str(&fs::read_to_string(path)?)?;
+    let title = &mut banner.title.english;
+    let last = title.pop().ok_or_else(|| anyhow!("empty banner title"))?;
+    title.push(if last == 'k' { 'o' } else { 'k' });
+    fs::write(path, serde_saphyr::to_string(&banner)?)?;
+    Ok(())
 }
 
 /// Flips a bit in the middle of a file, leaving its size alone so the ROM layout does not move.
@@ -160,6 +183,7 @@ fn test_dsi_hashes_are_regenerated() -> Result<()> {
             println!("skipping {file_name}, not a DSi ROM");
             continue;
         }
+        let has_arm9_hash = raw_rom.header()?.sha1_hmac_arm9 != [0; 20];
 
         // The extract directory must not end in `.nds`, or the ROM iterator would pick it up as a ROM on the next run.
         let base_name = path.file_stem().unwrap().to_string_lossy();
@@ -173,22 +197,24 @@ fn test_dsi_hashes_are_regenerated() -> Result<()> {
         // the recomputed tables and hashes are right, not merely self-consistent.
         let rebuilt = build(&extract_path, &test.key)?;
         assert!(rebuilt == original, "{file_name}: unmodified rebuild did not match");
-        let before = assert_self_consistent(&rebuilt, &test.key, "unmodified")?;
+        let before = assert_self_consistent(&rebuilt, &test.key, has_arm9_hash, "unmodified")?;
 
         // Now change the DS area, the banner and the ARM9i, and check the hashes follow the new contents. Touching the ARM9i
         // also moves the Modcrypt key, since Key_Y is the ARM9i hash.
         flip_a_bit(&extract_path.join("dsi/arm9i.bin"))?;
 
-        let banner_config = extract_path.join("banner/banner.yaml");
-        let banner_yaml = fs::read_to_string(&banner_config)?;
-        assert!(banner_yaml.contains("Nintendo"), "banner title not found");
-        fs::write(&banner_config, banner_yaml.replacen("Nintendo", "Nintendk", 1))?;
+        modify_banner_title(&extract_path.join("banner/banner.yaml"))?;
+
+        // ROMs without any files have no `files` directory
+        let files_path = extract_path.join("files");
         let mut asset = None;
-        for entry in WalkDir::new(extract_path.join("files")) {
-            let entry = entry?;
-            if entry.file_type().is_file() && entry.metadata()?.len() > 16 {
-                asset = Some(entry.path().to_path_buf());
-                break;
+        if files_path.exists() {
+            for entry in WalkDir::new(files_path) {
+                let entry = entry?;
+                if entry.file_type().is_file() && entry.metadata()?.len() > 16 {
+                    asset = Some(entry.path().to_path_buf());
+                    break;
+                }
             }
         }
         if let Some(asset) = asset {
@@ -198,7 +224,7 @@ fn test_dsi_hashes_are_regenerated() -> Result<()> {
             let modified = build(&extract_path, &test.key)?;
             assert_eq!(modified.len(), original.len(), "{file_name}: modified ROM changed size");
             assert!(modified != original, "{file_name}: modified ROM is identical to the original");
-            let after = assert_self_consistent(&modified, &test.key, "modified")?;
+            let after = assert_self_consistent(&modified, &test.key, has_arm9_hash, "modified")?;
 
             // Every hash that covers changed data must actually have changed. If any of these were copied out of the original
             // header instead of recomputed, the rebuilt ROM would be silently corrupt.
@@ -208,8 +234,11 @@ fn test_dsi_hashes_are_regenerated() -> Result<()> {
             assert_ne!(before.arm9i, after.arm9i, "ARM9i hash did not change");
             assert_ne!(before.banner, after.banner, "banner hash did not change");
 
-            // The ARM9 and ARM7 were untouched, so their hashes must not move.
-            assert_eq!(before.arm9_with_secure_area, after.arm9_with_secure_area, "ARM9 hash changed unexpectedly");
+            // The ARM9 and ARM7 were untouched, so they must not change except for the ARM9i's end address in the ARM9.
+            assert!(
+                arm9_without_arm9i_end(&original)? == arm9_without_arm9i_end(&modified)?,
+                "{file_name}: ARM9 changed unexpectedly"
+            );
             assert_eq!(before.arm7, after.arm7, "ARM7 hash changed unexpectedly");
 
             // A new Modcrypt key means the stored ARM9i ciphertext must differ beyond the one flipped bit.
