@@ -494,13 +494,20 @@ impl<'a> Tokens<'a> {
                     };
                     #[allow(clippy::arithmetic_side_effects)] // small number
                     let end = start + pair.length;
-                    if end > decompressed.len() {
-                        OutOfBoundsSnafu { pair, offset }.fail()?;
+                    if end <= decompressed.len() {
+                        decompressed.extend_from_within(start..end);
+                    } else {
+                        decompressed.reserve(pair.length);
+                        for i in 0..pair.length {
+                            #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+                            // start + i == decompressed.len() - pair.distance < decompressed.len() since pair.distance >= MIN_SUBSEQUENCE
+                            let byte = decompressed[start + i];
+                            decompressed.push(byte);
+                        }
                     }
 
-                    #[allow(clippy::indexing_slicing)] // range is checked
+                    #[allow(clippy::indexing_slicing)] // end <= decompressed.len() after extending
                     let bytes: Vec<u8> = decompressed[start..end].to_vec();
-                    decompressed.extend_from_slice(&bytes);
                     tokens.push(Token::Pair((pair, Cow::Owned(bytes))));
                 }
                 if iter.peek().is_none() {
@@ -544,5 +551,60 @@ mod tests {
         let result = Lz77 {}.decompress(&bytes).unwrap();
         assert!(result.decompressed.is_empty());
         assert!(result.decompressed.capacity() <= bytes.len() * MAX_EXPANSION_RATIO);
+    }
+
+    #[test]
+    fn decompress_overlapping_pair() {
+        // Stream (read backwards):
+        //   flags = 0b0001_0000 (3 literals, then 1 pair)
+        //   literals: 0x11, 0x22, 0x33 -> decompressed (reversed) = [0x11, 0x22, 0x33]
+        //   pair: distance = 3, length = 5 (0x2000) -> appends [0x11, 0x22, 0x33, 0x11, 0x22]
+        // Final decompressed (reversed back): [0x22, 0x11, 0x33, 0x22, 0x11, 0x33, 0x22, 0x11]
+        let pair_bytes = Pair { length: 5, distance: 3 }.to_be_bytes();
+        // Stored in reverse order before footer: pair_lo, pair_hi, lit3, lit2, lit1, flags
+        let mut compressed = vec![pair_bytes[1], pair_bytes[0], 0x33, 0x22, 0x11, 0b0001_0000];
+        let total_size = (compressed.len() + 8) as u32;
+        let read_offset = 8u8;
+        let write_offset = 0u32;
+        compressed.extend_from_slice(&total_size.to_le_bytes()[..3]);
+        compressed.push(read_offset);
+        compressed.extend_from_slice(&write_offset.to_le_bytes());
+
+        let result = Lz77 {}.decompress(&compressed).unwrap();
+        assert_eq!(result.decompressed, vec![0x22, 0x11, 0x33, 0x22, 0x11, 0x33, 0x22, 0x11]);
+    }
+
+    #[test]
+    fn decompress_overlapping_pair_multiple_wraps() {
+        // distance = 3, length = 18 (MAX_SUBSEQUENCE): wraps 6 full times
+        let pair_bytes = Pair { length: MAX_SUBSEQUENCE, distance: 3 }.to_be_bytes();
+        let mut compressed = vec![pair_bytes[1], pair_bytes[0], 0x03, 0x02, 0x01, 0b0001_0000];
+        let total_size = (compressed.len() + 8) as u32;
+        let read_offset = 8u8;
+        let write_offset = ((3 + MAX_SUBSEQUENCE) - total_size as usize) as u32;
+        compressed.extend_from_slice(&total_size.to_le_bytes()[..3]);
+        compressed.push(read_offset);
+        compressed.extend_from_slice(&write_offset.to_le_bytes());
+
+        let result = Lz77 {}.decompress(&compressed).unwrap();
+        let mut expected = [0x01u8, 0x02, 0x03].repeat(7);
+        expected.reverse();
+        assert_eq!(result.decompressed, expected);
+    }
+
+    #[test]
+    fn decompress_distance_out_of_bounds_is_error() {
+        // Only 2 literals before a pair with distance = 3 -> still OutOfBounds
+        let pair_bytes = Pair { length: 3, distance: 3 }.to_be_bytes();
+        let mut compressed = vec![pair_bytes[1], pair_bytes[0], 0x22, 0x11, 0b0010_0000];
+        let total_size = (compressed.len() + 8) as u32;
+        let read_offset = 8u8;
+        let write_offset = 0u32;
+        compressed.extend_from_slice(&total_size.to_le_bytes()[..3]);
+        compressed.push(read_offset);
+        compressed.extend_from_slice(&write_offset.to_le_bytes());
+
+        let err = Lz77 {}.decompress(&compressed).err().unwrap();
+        assert!(matches!(err, Lz77DecompressError::OutOfBounds { .. }));
     }
 }
