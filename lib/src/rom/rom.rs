@@ -1608,8 +1608,9 @@ impl<'a> Rom<'a> {
 
         let layout = DsiLayout::calculate(config, &params, dsi, region_start, sector_hashtable_offset)?;
         let layout = if header_dsi.ds_rom_region_end == 0 {
-            // Some DSiWare games do not set ds_rom_region_end
-            let needed = align_up(layout.rom_size_ds, 0x800, "DSi region start")?;
+            // Some (all?) DSiWare titles do not set ds_rom_region_end
+            let after_ds = layout.rom_size_ds.checked_add(1).ok_or_else(|| OverflowError::new("DSi region start"))?;
+            let needed = align_up(after_ds, 0x400, "DSi region start")?;
             DsiLayout::calculate(config, &params, dsi, needed, sector_hashtable_offset)?
         } else if layout.rom_size_ds > region_start {
             let needed = layout.rom_size_ds.next_multiple_of(DSI_REGION_UNIT);
