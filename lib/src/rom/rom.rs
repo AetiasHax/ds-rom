@@ -1524,6 +1524,7 @@ impl<'a> Rom<'a> {
         let ntr_region_end = writer.position();
         writer.set_position(fat_offset)?;
         writer.copy(bytemuck::cast_slice(&file_allocs))?;
+        writer.set_position(ntr_region_end)?;
 
         if self.header.version() >= HeaderVersion::Dsi {
             // --------------------- ARM9/ARM7 SHA1-HMACs ---------------------
@@ -1553,7 +1554,6 @@ impl<'a> Rom<'a> {
             context.dsi_header = Some(DsiHeaderBuildContext { sha1_hmac_arm9_with_secure_area, sha1_hmac_arm7 });
 
             // --------------------- Write DSi area ---------------------
-            writer.set_position(ntr_region_end)?;
             context.dsi = self.build_dsi_area(&mut writer, &mut context, &banner, arm9_offset, encrypted_secure_area)?;
         }
 
