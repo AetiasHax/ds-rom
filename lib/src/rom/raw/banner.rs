@@ -350,7 +350,7 @@ impl BannerVersion {
         match self {
             BannerVersion::Original => 0x840,
             BannerVersion::China => 0x940,
-            BannerVersion::Korea => 0x1240,
+            BannerVersion::Korea => 0xa40,
             BannerVersion::Animated => 0x23c0,
         }
     }
@@ -628,3 +628,15 @@ pub struct BannerKeyframe {
 
 unsafe impl Zeroable for BannerKeyframe {}
 unsafe impl Pod for BannerKeyframe {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn banner_size_ends_at_last_checksum() {
+        for version in [BannerVersion::Original, BannerVersion::China, BannerVersion::Korea, BannerVersion::Animated] {
+            assert_eq!(version.banner_size(), version.crc_range().end as usize, "{version}");
+        }
+    }
+}
