@@ -746,6 +746,7 @@ impl<'a> FileSystem<'a> {
                         parent_id: parent.id,
                         path_name: path,
                         offset: file.original_offset,
+                        is_empty: file.contents.is_empty(),
                     });
                 }
             }
@@ -809,7 +810,13 @@ impl<'a> FileSystem<'a> {
                 // Replace the children with their parent
                 let offset = paths[children_start].offset;
                 paths.drain(children_start..children_end);
-                paths.insert(children_start, PathOrder { id: parent_id, parent_id: parent.parent_id, path_name, offset });
+                paths.insert(children_start, PathOrder {
+                    id: parent_id,
+                    parent_id: parent.parent_id,
+                    path_name,
+                    offset,
+                    is_empty: false,
+                });
             } else {
                 children_start = children_end;
             }
@@ -878,6 +885,7 @@ struct PathOrder {
     parent_id: u16,
     path_name: String,
     offset: u32,
+    is_empty: bool,
 }
 
 impl PartialOrd for PathOrder {
@@ -888,7 +896,8 @@ impl PartialOrd for PathOrder {
 
 impl Ord for PathOrder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.offset.cmp(&other.offset)
+        // An empty file has the same offset as the file after it, so it must come first
+        (self.offset, !self.is_empty, self.id).cmp(&(other.offset, !other.is_empty, other.id))
     }
 }
 
@@ -971,6 +980,16 @@ mod tests {
     /// Runs `f` in a thread with a small stack, as callers may not have much stack space to spare.
     fn with_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new().stack_size(1024 * 1024).spawn(f).unwrap().join().unwrap()
+    }
+
+    #[test]
+    fn path_order_empty_file_first() {
+        let path_order =
+            |id, offset, is_empty| PathOrder { id, parent_id: ROOT_DIR_ID, path_name: String::new(), offset, is_empty };
+        let mut paths =
+            [path_order(0, 0x400, false), path_order(1, 0x200, false), path_order(3, 0x200, true), path_order(2, 0x200, true)];
+        paths.sort_unstable();
+        assert_eq!(paths.map(|path| path.id), [2, 3, 1, 0]);
     }
 
     #[test]
