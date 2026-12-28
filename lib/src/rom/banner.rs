@@ -85,8 +85,8 @@ impl Banner {
             animation: animation.copied(),
         });
         let keyframes = if let Some(animation) = animation {
-            // A keyframe with no duration ends the animation
-            let used = animation.keyframes.iter().rposition(|keyframe| keyframe.frame_duration() > 0);
+            // A keyframe full of zeros ends the animation
+            let used = animation.keyframes.iter().rposition(|keyframe| bytemuck::bytes_of(keyframe) != [0, 0]);
             #[allow(clippy::indexing_slicing)] // always in bounds
             #[allow(clippy::arithmetic_side_effects)] // small number
             let keyframes = animation.keyframes[..used.map_or(0, |i| i + 1)].iter().map(BannerKeyframe::load_raw).collect();
