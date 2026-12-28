@@ -491,7 +491,7 @@ impl Capacity {
     /// Calculates the needed capacity from a given ROM size.
     pub fn from_size(size: u32) -> Self {
         #[allow(clippy::arithmetic_side_effects)] // u32::leading_zeros returns at most 32
-        let bits = 32 - size.leading_zeros() as u8;
+        let bits = 32 - size.next_power_of_two().leading_zeros() as u8;
         Self(bits.saturating_sub(17))
     }
 }
