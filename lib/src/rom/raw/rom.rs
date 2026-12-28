@@ -596,10 +596,10 @@ impl<'a> Rom<'a> {
 
         // Get the alignment of the current section, by looking at the address of the next section.
         fn get_alignment(next_section: u32) -> u32 {
-            if next_section.trailing_zeros() >= 9 {
-                0x200
-            } else {
-                DEFAULT_ALIGNMENT
+            match next_section.trailing_zeros() {
+                10.. => 0x400,
+                9 => 0x200,
+                _ => DEFAULT_ALIGNMENT,
             }
         }
 
