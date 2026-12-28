@@ -359,7 +359,7 @@ impl<'a> FileSystem<'a> {
             if Self::is_dir(id) {
                 max_dir_id = max_dir_id.max(id);
                 let mut dir = Dir { id, name, parent_id: parent.id, children: vec![] };
-                let (max_child_dir_id, max_child_file_id) = Self::parse_subtable(ctx, &mut dir, depth.saturating_add(1))?;
+                let (max_child_file_id, max_child_dir_id) = Self::parse_subtable(ctx, &mut dir, depth.saturating_add(1))?;
                 max_dir_id = max_dir_id.max(max_child_dir_id);
                 max_file_id = max_file_id.max(max_child_file_id);
 
@@ -1021,6 +1021,26 @@ mod tests {
     fn parse_dir_listed_twice_is_error() {
         let result = parse(&make_fnt(&[&[0xf001, 0xf001], &[]]));
         assert!(matches!(result, Err(FileParseError::DirectoryRevisited { id: 0xf001, .. })));
+    }
+
+    #[test]
+    fn parse_next_ids_with_nested_dirs() {
+        let make_subtable = |data: &[u8]| FntSubtable {
+            directory: Cow::Owned(FntDirectory { subtable_offset: 0, first_file_id: 0, parent_id: 0 }),
+            data: Cow::Owned(data.to_vec()),
+        };
+        // /d/d/f, where the directories are 0xf001 and 0xf002 and the file is 0
+        let fnt = Fnt::new(vec![
+            make_subtable(&[0x81, b'd', 0x01, 0xf0, 0]),
+            make_subtable(&[0x81, b'd', 0x02, 0xf0, 0]),
+            make_subtable(&[0x01, b'f', 0]),
+        ])
+        .unwrap();
+        let header = vec![0u32; size_of::<raw::Header>() / 4];
+        let rom = raw::Rom::new(bytemuck::cast_slice::<u32, u8>(&header));
+        let files = FileSystem::parse(&fnt, &[FileAlloc { start: 0, end: 4 }], &rom).unwrap();
+        assert_eq!(files.next_file_id, 1);
+        assert_eq!(files.next_dir_id, 0xf003);
     }
 
     #[test]
