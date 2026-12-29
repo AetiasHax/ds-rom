@@ -87,7 +87,7 @@ impl DsiAutoloadKind for Arm7iAutoloadKind {
 }
 
 /// Info about an DSi autoload block.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Copy)]
 pub struct DsiAutoloadInfo<P: DsProgram> {
     /// Entry in the autoload list.
     pub list_entry: AutoloadInfoEntry,
