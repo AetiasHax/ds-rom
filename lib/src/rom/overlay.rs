@@ -105,6 +105,12 @@ pub enum OverlayError {
         /// Backtrace to the source of the error.
         backtrace: Backtrace,
     },
+    /// See [`OverflowError`].
+    #[snafu(transparent)]
+    Overflow {
+        /// Source error.
+        source: OverflowError,
+    },
 }
 
 /// Errors related to [`Overlay::decrypt_dsprot`] and [`Overlay::encrypt_dsprot`].
@@ -131,6 +137,12 @@ impl<'a> Overlay<'a> {
         let OverlayOptions { originally_compressed, originally_signed, info, dsprot_state } = options;
         let data = data.into();
 
+        // Ensure Self::end_address() doesn't overflow
+        info.base_address
+            .checked_add(info.code_size)
+            .and_then(|address| address.checked_add(info.bss_size))
+            .ok_or_else(|| OverflowError::new(format!("end address of overlay {}", info.id)))?;
+
         Ok(Self { originally_compressed, originally_signed, info, signature: None, data, dsprot_state })
     }
 
@@ -150,14 +162,12 @@ impl<'a> Overlay<'a> {
         let header = rom.header()?;
         let in_dsi_area = header.has_dsi_area() && alloc.start >= header.arm9i.offset;
 
-        let mut parsed_overlay = Self {
+        let mut parsed_overlay = Self::new(data, OverlayOptions {
             originally_compressed: overlay.flags.is_compressed(),
             originally_signed: overlay.flags.is_signed(),
             info: OverlayInfo { in_dsi_area, ..OverlayInfo::new(overlay) },
-            signature: None,
-            data: Cow::Borrowed(data),
             dsprot_state: DsProtState::None,
-        };
+        })?;
 
         if overlay.flags.is_signed() {
             let num_overlays = rom.num_arm9_overlays()?;
@@ -195,14 +205,12 @@ impl<'a> Overlay<'a> {
             return SignedArm7OverlaySnafu {}.fail();
         }
 
-        let overlay = Self {
+        let overlay = Self::new(data, OverlayOptions {
             originally_compressed: overlay.flags.is_compressed(),
             originally_signed: overlay.flags.is_signed(),
             info: OverlayInfo::new(overlay),
-            signature: None,
-            data: Cow::Borrowed(data),
             dsprot_state: DsProtState::None,
-        };
+        })?;
 
         Ok(overlay)
     }
@@ -239,17 +247,9 @@ impl<'a> Overlay<'a> {
     }
 
     /// Returns the end address of this [`Overlay`].
-    ///
-    /// # Errors
-    ///
-    /// This function will return an error if the base address, code size and .bss size add up to more than 32 bits, which
-    /// can happen if the overlay table is malformed.
-    pub fn end_address(&self) -> Result<u32, OverflowError> {
-        self.info
-            .base_address
-            .checked_add(self.info.code_size)
-            .and_then(|address| address.checked_add(self.info.bss_size))
-            .ok_or_else(|| OverflowError::new(format!("end address of overlay {}", self.info.id)))
+    #[allow(clippy::arithmetic_side_effects)] // checked by Self::new()
+    pub fn end_address(&self) -> u32 {
+        self.info.base_address + self.info.code_size + self.info.bss_size
     }
 
     /// Returns the size of initialized data in this [`Overlay`].
@@ -489,7 +489,7 @@ impl OverlayInfo {
 mod tests {
     use super::*;
 
-    fn make_overlay(base_address: u32, code_size: u32, bss_size: u32) -> Overlay<'static> {
+    fn make_overlay(base_address: u32, code_size: u32, bss_size: u32) -> Result<Overlay<'static>, OverlayError> {
         let info = OverlayInfo {
             id: 0,
             base_address,
@@ -503,19 +503,19 @@ mod tests {
         };
         let options =
             OverlayOptions { originally_compressed: false, originally_signed: false, info, dsprot_state: DsProtState::None };
-        Overlay::new(vec![], options).unwrap()
+        Overlay::new(vec![], options)
     }
 
     #[test]
     fn end_address() {
-        assert_eq!(make_overlay(0x02000000, 0x100, 0x20).end_address().unwrap(), 0x02000120);
-        assert_eq!(make_overlay(0xffffffe0, 0x10, 0xf).end_address().unwrap(), u32::MAX);
+        assert_eq!(make_overlay(0x02000000, 0x100, 0x20).unwrap().end_address(), 0x02000120);
+        assert_eq!(make_overlay(0xffffffe0, 0x10, 0xf).unwrap().end_address(), u32::MAX);
     }
 
     #[test]
     fn end_address_overflow_is_error() {
-        assert!(make_overlay(0xfffffff0, 0x10, 0).end_address().is_err());
-        assert!(make_overlay(0xfffffff0, 0x8, 0x8).end_address().is_err());
-        assert!(make_overlay(0x02000000, 0, u32::MAX).end_address().is_err());
+        assert!(make_overlay(0xfffffff0, 0x10, 0).is_err());
+        assert!(make_overlay(0xfffffff0, 0x8, 0x8).is_err());
+        assert!(make_overlay(0x02000000, 0, u32::MAX).is_err());
     }
 }
