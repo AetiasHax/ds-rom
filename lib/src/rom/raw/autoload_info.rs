@@ -215,7 +215,7 @@ impl AutoloadInfo {
         let kind = match list_entry.base_address {
             0x2320000 => AutoloadKind::Main,
             0x1ff8000 => AutoloadKind::Itcm,
-            0x27e0000 | 0x27c0000 | 0x23c0000 | 0x2fe0000 => AutoloadKind::Dtcm,
+            0x27e0000 | 0x27c0000 | 0x23c0000 | 0x23e0000 | 0x2fe0000 => AutoloadKind::Dtcm,
             _ => AutoloadKind::Unknown(index),
         };
 
